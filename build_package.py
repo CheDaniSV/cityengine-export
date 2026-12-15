@@ -347,7 +347,7 @@ def build(job, output):
         print('WARNING: %d objects skipped. See export-report.json inside ZIP.' %
               len(manifest['skippedObjects']), flush=True)
     if fallback_objects:
-        print('WARNING: %d objects use start shapes because no rule file was available. See export-report.json.' %
+        print('WARNING: %d objects were exported using their start shapes. See export-report.json.' %
               len(fallback_objects), flush=True)
     if manifest['attributeWarningCount']:
         print('WARNING: %d attributes omitted; geometry retained. See export-report.json.' %

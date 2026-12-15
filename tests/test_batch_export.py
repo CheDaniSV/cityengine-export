@@ -91,8 +91,26 @@ class BatchTests(unittest.TestCase):
 
     def test_missing_object_is_not_silently_omitted(self):
         self.write_log()
-        with self.assertRaisesRegex(RuntimeError, 'No unambiguous OBJ mapping'):
-            exporter.batch_file_map(str(self.log), ['parent:a', 'parent:2', 'missing'])
+        for retry in (None, []):
+            with self.subTest(retry=retry):
+                with self.assertRaisesRegex(RuntimeError, 'No unambiguous OBJ mapping'):
+                    exporter.batch_file_map(str(self.log), ['parent:a', 'parent:2', 'missing'], [], retry)
+                self.assertIn(retry, (None, []))
+
+    def test_unlisted_file_blocks_fallback_for_ok_object_without_obj(self):
+        self.log.write_text("Initial shapes:\n0 : OK 'Fence' OID 'fence'\nFiles created:\n",
+                            encoding='utf-8')
+        (self.root / 'unlisted.obj').touch()
+        retry = []
+        with self.assertRaisesRegex(RuntimeError, 'differ from native export log'):
+            exporter.batch_file_map(str(self.log), ['fence'], [], retry)
+        self.assertEqual(retry, [])
+
+    def test_ok_object_without_obj_requires_auto_fallback(self):
+        self.log.write_text("Initial shapes:\n0 : OK 'Fence' OID 'fence'\nFiles created:\n",
+                            encoding='utf-8')
+        with self.assertRaisesRegex(RuntimeError, 'No unambiguous OBJ mapping.*fence'):
+            exporter.batch_file_map(str(self.log), ['fence'])
 
     def write_lossy_log(self, second_mesh='mesh_2'):
         (self.root / 'geometry_\u0414\u043e\u043c.obj').write_text(
@@ -218,7 +236,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(values['setVertexNormals'], 'NONE')
         self.assertEqual(items[6299]['obj'], mapping['obj-6299'])
 
-    def test_auto_retries_only_missing_rules_in_one_shape_batch(self):
+    def test_auto_retries_missing_rules_and_ok_models_without_obj_in_one_shape_batch(self):
         class CE:
             def __init__(self):
                 self.calls = []
@@ -230,9 +248,12 @@ class BatchTests(unittest.TestCase):
                 lines = ['Initial shapes:']
                 files = ['Files created:']
                 for index, oid in enumerate(objects):
-                    if mode == 'MODEL_GEOMETRY' and oid != 'good':
-                        lines.extend(["%d : ERROR 'Lane' OID '%s'" % (index, oid),
-                                      '\tGenerate errors:', '\t\tNo rule file'])
+                    if mode == 'MODEL_GEOMETRY' and oid == 'fence':
+                        lines.append("%d : OK 'Fence_On_Polygon' OID '%s'" % (index, oid))
+                    elif mode == 'MODEL_GEOMETRY' and oid != 'good':
+                        reason = 'Unknown rule' if oid == 'cableway' else 'No rule file'
+                        lines.extend(["%d : ERROR 'Shape' OID '%s'" % (index, oid),
+                                      '\tGenerate errors:', '\t\t' + reason])
                     else:
                         lines.append("%d : OK 'Shape' OID '%s'" % (index, oid))
                         filename = 'geometry_%d.obj' % index
@@ -242,15 +263,20 @@ class BatchTests(unittest.TestCase):
                 (root / 'geometry.log').write_text('\n'.join(lines + files), encoding='utf-8')
 
         ce = CE()
-        items = [{'id': oid, 'name': 'Object', 'kind': 'model'} for oid in ['good', 'lane:a', 'lane:b']]
+        items = [{'id': oid, 'name': 'Object', 'kind': 'model'}
+                 for oid in ['good', 'lane:a', 'lane:b', 'fence', 'cableway']]
         skipped = exporter.export_batch(ce, Settings, [i['id'] for i in items], items,
                                         str(self.root), 'MODEL_GEOMETRY', allow_shape_fallback=True)
-        self.assertEqual(ce.calls, [(['good', 'lane:a', 'lane:b'], 'MODEL_GEOMETRY'),
-                                    (['lane:a', 'lane:b'], 'SHAPE_GEOMETRY')])
+        self.assertEqual(ce.calls, [(['good', 'lane:a', 'lane:b', 'fence', 'cableway'], 'MODEL_GEOMETRY'),
+                                    (['lane:a', 'lane:b', 'fence', 'cableway'], 'SHAPE_GEOMETRY')])
         self.assertEqual(skipped, [])
         self.assertEqual(items[0]['kind'], 'model')
         self.assertEqual(items[1]['kind'], 'shape')
-        self.assertEqual(items[2]['fallback']['id'], 'lane:b')
+        self.assertEqual(items[2]['fallback']['code'], 'no_rule_file_shape_fallback')
+        self.assertEqual(items[3]['kind'], 'shape')
+        self.assertEqual(items[3]['fallback']['id'], 'fence')
+        self.assertEqual(items[3]['fallback']['code'], 'model_missing_obj_shape_fallback')
+        self.assertEqual(items[4]['fallback']['code'], 'unknown_rule_shape_fallback')
         self.assertTrue(all('obj' in item for item in items))
 
     def test_retry_mode_does_not_hide_unrelated_errors(self):

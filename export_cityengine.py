@@ -308,6 +308,11 @@ def batch_file_map(log_path, expected_ids, skipped=None, retry_shapes=None):
     progress('Reading native export log: ' + log_path)
     lines = read_native_log(log_path).split('\n')
     initial = {}
+    successful_names = {}
+    unavailable_rules = (
+        ('no rule file', 'no_rule_file_shape_fallback'),
+        ('unknown rule', 'unknown_rule_shape_fallback'),
+    )
     empty_ids = set()
     placeholder_ids = set()
     expected = set(expected_ids)
@@ -342,7 +347,9 @@ def batch_file_map(log_path, expected_ids, skipped=None, retry_shapes=None):
                             skipped.append({'id': oid, 'name': name, 'code': 'missing_asset_placeholder',
                                             'reason': following.strip()})
                         placeholder_ids.add(oid)
-                if status.strip() != 'OK':
+                if status.strip() == 'OK':
+                    successful_names[oid] = name
+                else:
                     details = []
                     for following in lines[line_index + 1:]:
                         if not following.strip() or re.match(r'^\s*\d+\s*:', following):
@@ -352,17 +359,18 @@ def batch_file_map(log_path, expected_ids, skipped=None, retry_shapes=None):
                         details.append(following.strip())
                     detail = ' '.join(details)
                     empty_reason = 'no valid meshes remain in geometry after cleanup'
-                    error_lines = [s for s in details if s != 'Generate errors:']
+                    error_lines = [s.lower() for s in details if s != 'Generate errors:']
+                    fallback_code = next((code for reason, code in unavailable_rules
+                                          if error_lines and all(reason in s for s in error_lines)), None)
                     if (skipped is not None and oid in expected and error_lines and
-                            all(empty_reason in s.lower() for s in error_lines)):
+                            all(empty_reason in s for s in error_lines)):
                         empty_ids.add(oid)
                         skipped.append({'id': oid, 'name': name,
                                         'code': 'empty_geometry_after_cleanup', 'reason': detail})
-                    elif (retry_shapes is not None and oid in expected and error_lines and
-                          all('no rule file' in s.lower() for s in error_lines)):
+                    elif retry_shapes is not None and oid in expected and fallback_code:
                         empty_ids.add(oid)
-                        retry_shapes.append({'id': oid, 'name': name,
-                                             'code': 'no_rule_file_shape_fallback', 'reason': detail})
+                        retry_shapes.append({'id': oid, 'name': name, 'code': fallback_code,
+                                             'reason': detail})
                     else:
                         raise RuntimeError('CityEngine export failed for ' + oid + ': ' + status +
                                            '. ' + detail + '. Log: ' + log_path)
@@ -411,11 +419,7 @@ def batch_file_map(log_path, expected_ids, skipped=None, retry_shapes=None):
         if oid in empty_ids:
             raise RuntimeError('Unexpected OBJ for a failed object: ' + oid)
         result[oid].append(path)
-    missing = [oid for oid, paths in result.items() if not paths]
-    if missing:
-        raise RuntimeError('No unambiguous OBJ mapping for %d objects (first: %s). Log: %s' %
-                           (len(missing), missing[0], log_path))
-    # Detect unlisted OBJ files as well as missing objects.
+    # Unlisted files must fail before retrying shapes reported OK without an OBJ.
     actual = set()
     for folder, _, names in os.walk(root):
         actual.update(os.path.normcase(canonical_path(os.path.join(as_text(folder), as_text(n))))
@@ -423,6 +427,18 @@ def batch_file_map(log_path, expected_ids, skipped=None, retry_shapes=None):
     mapped = set(os.path.normcase(p) for paths in result.values() for p in paths)
     if actual != mapped | ignored_paths:
         raise RuntimeError('OBJ files differ from native export log: ' + log_path)
+    missing = sorted(oid for oid, paths in result.items() if not paths)
+    if retry_shapes is not None and section == 'files':
+        for oid in missing:
+            if oid in successful_names:
+                retry_shapes.append({'id': oid, 'name': successful_names[oid],
+                                     'code': 'model_missing_obj_shape_fallback',
+                                     'reason': 'CityEngine reported OK without an OBJ for this start shape.'})
+                del result[oid]
+        missing = [oid for oid in missing if oid in result]
+    if missing:
+        raise RuntimeError('No unambiguous OBJ mapping for %d objects (first: %s). Log: %s' %
+                           (len(missing), missing[0], log_path))
     progress('File mapping ready: %d objects' % len(result))
     return result
 
@@ -507,7 +523,7 @@ def export_batch(ce, settings_class, objects, items, directory, geometry, allow_
         retry_pairs = [(obj, item) for obj, item in zip(objects, items) if item['id'] in retry_by_id]
         retry_directory = os.path.join(directory, 'shape_fallback')
         os.makedirs(retry_directory)
-        print('WARNING: %d objects have no rule file; exporting their start shapes in one batch.' % len(retry_pairs))
+        print('WARNING: %d models produced no OBJ; exporting their start shapes in one batch.' % len(retry_pairs))
         skipped.extend(export_batch(ce, settings_class, [p[0] for p in retry_pairs],
                                     [p[1] for p in retry_pairs], retry_directory, 'SHAPE_GEOMETRY'))
         for obj, item in retry_pairs:
