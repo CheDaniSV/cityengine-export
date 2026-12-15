@@ -1,0 +1,7 @@
+/exports/
+__pycache__/
+/.cache/
+/.python/
+/.venv/
+*.pyc
+*$py.class

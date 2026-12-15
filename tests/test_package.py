@@ -1,0 +1,226 @@
+import copy
+import base64
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import build_package as package
+from osgeo import ogr, osr
+from shapely.geometry import Polygon, shape
+from shapely import transform
+
+
+def write_shp(path, polygon):
+    driver = ogr.GetDriverByName('ESRI Shapefile')
+    dataset = driver.CreateDataSource(str(path))
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(32653)
+    layer = dataset.CreateLayer('geometry', srs, ogr.wkbPolygon)
+    feature = ogr.Feature(layer.GetLayerDefn())
+    feature.SetGeometry(ogr.CreateGeometryFromWkt(polygon.wkt))
+    layer.CreateFeature(feature)
+    dataset = None
+
+
+def write_obj(path, polygon, offset=0):
+    # Triangulated rectangle with both a roof and vertical wall.
+    x, y, right, top = polygon.bounds
+    coords = [(x + offset, 10, -y), (right + offset, 10, -y),
+              (right + offset, 10, -top), (x + offset, 10, -top),
+              (x + offset, 0, -y), (right + offset, 0, -y)]
+    lines = ['v %s %s %s' % p for p in coords]
+    lines += ['f 1 2 3', 'f 1 3 4', 'f 1 5 6', 'f 1 6 2']
+    path.write_text('\n'.join(lines), encoding='utf-8')
+
+
+class PackageTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.polygon = Polygon([(500000, 5350000), (500100, 5350000),
+                                (500100, 5350100), (500000, 5350100)],
+                               [[(500020, 5350020), (500020, 5350040),
+                                 (500040, 5350040), (500040, 5350020)]])
+        self.shp = self.root / 'geometry.shp'
+        write_shp(self.shp, self.polygon)
+        self.job = {'scene': '\u0421\u0446\u0435\u043d\u0430.cej', 'sourceCrs': 'EPSG:32653',
+                    'simplifyMeters': 0.05, 'layers': [
+                        {'id': 'layer-1', 'name': '\u0417\u0434\u0430\u043d\u0438\u044f',
+                         'objects': [{'id': 'obj-1', 'name': 'Building', 'kind': 'shape',
+                                      'shp': str(self.shp), 'attributes': {'floors': 4}}]}]}
+        self.output = self.root / 'citymap.zip'
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_roundtrip_preserves_hole_attributes_and_location(self):
+        manifest = package.build(self.job, self.output)
+        with zipfile.ZipFile(self.output) as archive:
+            data = json.loads(archive.read(manifest['layers'][0]['path']))
+            self.assertEqual(archive.testzip(), None)
+        feature = data['features'][0]
+        self.assertEqual(feature['properties']['attributes']['floors'], 4)
+        geo = shape(feature['geometry'])
+        self.assertEqual(len(geo.interiors), 1)
+        self.assertAlmostEqual(geo.bounds[0], 135, places=6)
+        self.assertTrue(48 < geo.centroid.y < 49)
+        back = package.Transformer.from_crs(4326, 32653, always_xy=True)
+        restored = transform(geo, lambda c: package.np.column_stack(back.transform(c[:, 0], c[:, 1])))
+        self.assertLess(self.polygon.symmetric_difference(restored).area, 0.01)
+
+    def test_duplicate_names_and_rename_keep_separate_ids(self):
+        layer2 = copy.deepcopy(self.job['layers'][0])
+        layer2['id'] = 'layer-2'
+        self.job['layers'].append(layer2)
+        first = package.build(self.job, self.output)
+        self.assertNotEqual(first['layers'][0]['path'], first['layers'][1]['path'])
+        self.job['layers'][0]['name'] = 'Renamed'
+        self.job['layers'].pop()
+        second = package.build(self.job, self.output)
+        self.assertEqual(first['layers'][0]['path'], second['layers'][0]['path'])
+        with zipfile.ZipFile(self.output) as archive:
+            self.assertNotIn(first['layers'][1]['path'], archive.namelist())
+
+    def test_bad_crs_preserves_previous_package(self):
+        package.build(self.job, self.output)
+        previous = self.output.read_bytes()
+        self.job['sourceCrs'] = 'EPSG:32652'
+        with self.assertRaisesRegex(ValueError, 'CRS differs'):
+            package.build(self.job, self.output)
+        self.assertEqual(previous, self.output.read_bytes())
+
+    def test_model_projection_and_calibration(self):
+        rectangle = Polygon(self.polygon.exterior)
+        write_shp(self.root / 'reference.shp', rectangle)
+        obj = self.root / 'geometry.obj'
+        write_obj(obj, rectangle)
+        self.job['calibration'] = {'shp': str(self.root / 'reference.shp'), 'obj': [str(obj)]}
+        self.job['layers'][0]['objects'][0].update(kind='model', obj=[str(obj)])
+        result = package.build(self.job, self.output)
+        self.assertEqual(result['featureCount'], 1)
+        self.assertAlmostEqual(package.read_obj_projection([obj]).area, 10000)
+        write_obj(obj, rectangle, offset=100)
+        with self.assertRaisesRegex(ValueError, 'georeferencing check failed'):
+            package.build(self.job, self.output)
+
+    def test_native_calibration_uses_recorded_scene_crs_when_prj_omitted(self):
+        rectangle = Polygon(self.polygon.exterior)
+        reference = self.root / 'native.shp'
+        write_shp(reference, rectangle)
+        reference.with_suffix('.prj').unlink()
+        obj = self.root / 'native.obj'
+        write_obj(obj, rectangle)
+        crs = package.CRS.from_epsg(32653)
+        with self.assertRaisesRegex(ValueError, 'no CRS'):
+            package.read_shp(reference, crs)
+        package.verify_calibration({'shp': str(reference), 'obj': [str(obj)]}, crs)
+
+    def test_batch_shape_obj_retains_shape_metadata(self):
+        rectangle = Polygon(self.polygon.exterior)
+        reference = self.root / 'reference.shp'
+        write_shp(reference, rectangle)
+        obj = self.root / 'geometry.obj'
+        write_obj(obj, rectangle)
+        self.job['calibration'] = {'shp': str(reference), 'obj': [str(obj)]}
+        item = self.job['layers'][0]['objects'][0]
+        item.pop('shp')
+        item['obj'] = [str(obj)]
+        result = package.build(self.job, self.output)
+        with zipfile.ZipFile(self.output) as archive:
+            data = json.loads(archive.read(result['layers'][0]['path']))
+        self.assertEqual(data['features'][0]['properties']['geometrySource'], 'shape')
+        self.assertEqual(data['features'][0]['id'], 'obj-1')
+
+    def test_model_projection_preserves_courtyard(self):
+        obj = self.root / 'courtyard.obj'
+        # Four strips around an empty square, each represented by two triangles.
+        vertices, faces = [], []
+        for x1, y1, x2, y2 in [(0, 0, 10, 2), (0, 8, 10, 10), (0, 2, 2, 8), (8, 2, 10, 8)]:
+            base = len(vertices) + 1
+            vertices.extend([(x1, 5, -y1), (x2, 5, -y1), (x2, 5, -y2), (x1, 5, -y2)])
+            faces.extend([(base, base + 1, base + 2), (base, base + 2, base + 3)])
+        obj.write_text('\n'.join(['v %s %s %s' % v for v in vertices] +
+                                 ['f %s %s %s' % f for f in faces]), encoding='utf-8')
+        footprint = package.read_obj_projection([obj])
+        self.assertEqual(footprint.area, 64)
+        self.assertEqual(len(footprint.interiors), 1)
+
+    def test_nontriangulated_mesh_is_rejected(self):
+        obj = self.root / 'bad.obj'
+        obj.write_text('v 0 0 0\nv 1 0 0\nv 1 0 -1\nv 0 0 -1\nf 1 2 3 4\n')
+        with self.assertRaisesRegex(ValueError, 'triangulated'):
+            package.read_obj_projection([obj])
+
+    def test_native_two_vertex_face_is_empty_not_a_polygon(self):
+        obj = self.root / 'edge.obj'
+        obj.write_text('v 500000 0 -5350000\nv 500010 0 -5350010\nf 1 2\n')
+        with self.assertRaises(package.EmptyFootprint):
+            package.read_obj_projection([obj])
+
+    def test_duplicate_ids_rejected(self):
+        self.job['layers'].append(copy.deepcopy(self.job['layers'][0]))
+        with self.assertRaisesRegex(ValueError, 'Duplicate layer ID'):
+            package.build(self.job, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_basemap_requires_valid_georeferencing(self):
+        self.job['basemap'] = {'file': 'missing.png', 'coordinates': [[0, 0]] * 4}
+        with self.assertRaisesRegex(ValueError, 'invalid quadrilateral'):
+            package.build(self.job, self.output)
+
+    def test_skipped_objects_are_visible_in_zip_report_and_manifest(self):
+        warning = {'id': 'empty-1', 'name': 'Empty', 'layerId': 'layer-1',
+                   'code': 'empty_geometry_after_cleanup', 'reason': 'Native mesh cleanup failed'}
+        self.job['skippedObjects'] = [warning]
+        manifest = package.build(self.job, self.output)
+        self.assertEqual(manifest['exportStatus'], 'with_skips')
+        self.assertEqual(manifest['skippedObjects'], [warning])
+        with zipfile.ZipFile(self.output) as archive:
+            report = json.loads(archive.read(manifest['report']))
+        self.assertEqual(report['exportedObjects'], 1)
+        self.assertEqual(report['skippedObjectCount'], 1)
+        self.assertEqual(report['skippedObjects'][0]['id'], 'empty-1')
+
+    def test_shape_fallback_is_reported_as_exported_not_skipped(self):
+        item = self.job['layers'][0]['objects'][0]
+        item['fallback'] = {'id': item['id'], 'name': item['name'],
+                            'code': 'no_rule_file_shape_fallback', 'reason': 'No rule file'}
+        manifest = package.build(self.job, self.output)
+        self.assertEqual(manifest['exportStatus'], 'with_fallbacks')
+        with zipfile.ZipFile(self.output) as archive:
+            report = json.loads(archive.read(manifest['report']))
+        self.assertEqual(report['exportedObjects'], 1)
+        self.assertEqual(report['skippedObjectCount'], 0)
+        self.assertEqual(report['fallbackObjectCount'], 1)
+        self.assertEqual(report['fallbackObjects'][0]['layerId'], 'layer-1')
+
+    def test_attribute_warnings_keep_geometry_and_are_reported(self):
+        warning = {'id': 'obj-1', 'attribute': 'name', 'code': 'unsupported_attribute_value'}
+        self.job['attributeWarnings'] = [warning]
+        manifest = package.build(self.job, self.output)
+        self.assertEqual(manifest['attributeWarningCount'], 1)
+        self.assertEqual(manifest['exportStatus'], 'with_attribute_warnings')
+        with zipfile.ZipFile(self.output) as archive:
+            report = json.loads(archive.read(manifest['report']))
+            data = json.loads(archive.read(manifest['layers'][0]['path']))
+        self.assertEqual(report['attributeWarnings'], [warning])
+        self.assertEqual(len(data['features']), 1)
+
+    def test_basemap_is_embedded_with_coordinates(self):
+        image = self.root / 'satellite.png'
+        image.write_bytes(base64.b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9X8AAAAASUVORK5CYII='))
+        corners = [[135, 49], [136, 49], [136, 48], [135, 48]]
+        self.job['basemap'] = {'file': str(image), 'coordinates': corners}
+        manifest = package.build(self.job, self.output)
+        with zipfile.ZipFile(self.output) as archive:
+            self.assertEqual(archive.read(manifest['basemap']['path']), image.read_bytes())
+        self.assertEqual(manifest['basemap']['coordinates'], corners)
+
+
+if __name__ == '__main__':
+    unittest.main()

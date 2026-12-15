@@ -1,0 +1,98 @@
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from export_cityengine import as_text, json_value, collect_attributes
+
+
+class AttributeTests(unittest.TestCase):
+    def test_utf8_bytes_and_unicode_preserve_names_and_keys(self):
+        name = u'\u0416\u0438\u043b\u043e\u0439 \u0434\u043e\u043c'
+        self.assertEqual(as_text(name), name)
+        self.assertEqual(as_text(name.encode('utf-8')), name)
+        value = json_value({name.encode('utf-8'): [name.encode('utf-8'), name]})
+        self.assertEqual(value, {name: [name, name]})
+        self.assertEqual(json.loads(json.dumps(value, ensure_ascii=False)), value)
+
+    def test_utf8_attribute_names_and_values(self):
+        name = u'\u0438\u043c\u044f'
+        value = u'\u0416\u0438\u043b\u043e\u0439'
+        class CE(object):
+            def getAttributeList(self, obj):
+                return [name.encode('utf-8')]
+            def getAttribute(self, obj, key):
+                return value.encode('utf-8')
+        item = {'id': 'id:a', 'name': value, 'attributes': {}}
+        warnings = []
+        collect_attributes(CE(), object(), [name], item, 'layer', warnings)
+        self.assertEqual(item['attributes'], {name: value})
+        self.assertEqual(warnings, [])
+
+    @unittest.skipUnless(sys.platform.startswith('java'), 'Requires real Jython')
+    def test_wide_jython_strings(self):
+        from java.lang import String
+        from org.python.core import PyString
+        name = u'\u0416\u0438\u043b\u043e\u0439 \u0434\u043e\u043c'
+        wide = PyString(String(name))
+        with self.assertRaises(UnicodeDecodeError):
+            unicode(wide)
+        self.assertEqual(as_text(wide), name)
+        self.assertEqual(as_text(PyString(String(u'Caf\u00e9'))), u'Caf\u00e9')
+        self.assertEqual(json_value({wide: [wide]}), {name: [name]})
+        self.assertEqual(json.loads(json.dumps(json_value(wide), ensure_ascii=False)), name)
+
+    def test_native_values(self):
+        value = {'name': u'\u0414\u043e\u0440\u043e\u0433\u0430', 'height': 12.5,
+                 'values': [None, False, 42, (1, 2)]}
+        converted = json_value(value)
+        self.assertEqual(json.loads(json.dumps(converted)), converted)
+
+    def test_bad_attribute_keeps_other_attributes(self):
+        class CE(object):
+            def getAttributeList(self, obj):
+                return ['name', 'height']
+            def getAttribute(self, obj, name):
+                return object() if name == 'name' else 12.5
+        item = {'id': 'id:a', 'name': 'Road', 'attributes': {}}
+        warnings = []
+        collect_attributes(CE(), object(), ['name', 'height'], item, 'roads', warnings)
+        self.assertEqual(item['attributes'], {'height': 12.5})
+        self.assertEqual(warnings[0]['attribute'], 'name')
+        self.assertEqual(warnings[0]['id'], 'id:a')
+        json.dumps(warnings)
+
+    def test_nonfinite_and_cycles_rejected(self):
+        for value in [float('nan'), float('inf')]:
+            with self.assertRaises(ValueError):
+                json_value(value)
+        value = []
+        value.append(value)
+        with self.assertRaises(ValueError):
+            json_value(value)
+
+    @unittest.skipUnless(sys.platform.startswith('java'), 'Requires real Jython')
+    def test_java_values(self):
+        from java.lang import String, Boolean, Long, Double, Object
+        from java.math import BigDecimal
+        from java.util import ArrayList, HashMap
+        import jarray
+        values = ArrayList()
+        values.add(String(u'\u0414\u043e\u0440\u043e\u0433\u0430'))
+        values.add(Boolean(False))
+        values.add(Long('9223372036854775807'))
+        values.add(Double(12.5))
+        mapping = HashMap()
+        mapping.put('values', values)
+        converted = json_value(mapping)
+        self.assertEqual(converted['values'], [u'\u0414\u043e\u0440\u043e\u0433\u0430', False, 9223372036854775807, 12.5])
+        self.assertEqual(json.loads(json.dumps(converted)), converted)
+        self.assertEqual(json_value(jarray.array([1, 2], 'i')), [1, 2])
+        self.assertEqual(json_value(BigDecimal('1.234567890123456789')), '1.234567890123456789')
+        with self.assertRaises(TypeError):
+            json_value(Object())
+
+
+if __name__ == '__main__':
+    unittest.main()

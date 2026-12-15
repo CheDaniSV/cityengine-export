@@ -1,0 +1,720 @@
+# -*- coding: utf-8 -*-
+"""Run inside CityEngine (Jython 2.7 or Python 3), not from a system terminal."""
+from __future__ import print_function
+
+import io
+import array
+import glob
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    text_type = unicode
+except NameError:
+    text_type = str
+try:
+    integer_types = (int, long)
+    string_types = (basestring,)
+except NameError:
+    integer_types = (int,)
+    string_types = (str,)
+
+
+def progress(message):
+    print(u'[{0}] {1}'.format(time.strftime('%H:%M:%S'), message))
+    sys.stdout.flush()
+
+
+def as_text(value):
+    """Preserve Unicode, UTF-8 bytes and CityEngine's wide Jython PyString."""
+    if isinstance(value, text_type):
+        return value
+    if isinstance(value, bytes):
+        if sys.platform.startswith('java'):
+            # Old Jython permits Java UTF-16 characters inside a Python str.
+            # unicode(str) and str.decode() treat them as bytes and fail, e.g.
+            # U+0416 is reported as byte 0x16. Go through Java without a codec.
+            from java.lang import String
+            if any(ord(char) > 255 for char in value):
+                return text_type(String(value))
+            try:
+                return value.decode('utf-8')
+            except UnicodeDecodeError:
+                # A wide PyString can also contain only Latin-1 characters.
+                return text_type(String(value))
+        return value.decode('utf-8')
+    return text_type(value)
+
+
+def canonical_path(path):
+    """Avoid old Jython ntpath.abspath's Latin-1 encoding of wide strings."""
+    path = as_text(path)
+    if sys.platform.startswith('java'):
+        from java.io import File
+        return as_text(File(path).getCanonicalPath())
+    return os.path.realpath(path)
+
+
+# CityEngine's Scripts menu compiles the file with its path and may omit __file__.
+ROOT = os.path.dirname(canonical_path(globals().get('__file__') or sys._getframe().f_code.co_filename))
+
+
+def json_value(value, depth=0):
+    """Normalize native/Java attribute values without serializing opaque objects."""
+    if depth > 32:
+        raise ValueError('Attribute is cyclic or nested more than 32 levels')
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, string_types + (bytes,)):
+        return as_text(value)
+    if isinstance(value, integer_types):
+        return int(value)
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            raise ValueError('Non-finite attribute number')
+        return float(value)
+    if isinstance(value, dict):
+        return dict((as_text(k), json_value(v, depth + 1)) for k, v in value.items())
+    if isinstance(value, (list, tuple, array.array)):
+        return [json_value(v, depth + 1) for v in value]
+    if sys.platform.startswith('java'):
+        from java.lang import Boolean, Byte, Short, Integer, Long, Float, Double, CharSequence, Character
+        from java.math import BigInteger, BigDecimal
+        from java.util import Map, Collection
+        if isinstance(value, (CharSequence, Character)):
+            return as_text(value)
+        if isinstance(value, Boolean):
+            return bool(value.booleanValue())
+        if isinstance(value, (Byte, Short, Integer, Long, BigInteger)):
+            return int(text_type(value))
+        if isinstance(value, (Float, Double)):
+            return json_value(float(value.doubleValue()), depth + 1)
+        if isinstance(value, BigDecimal):
+            return text_type(value.toPlainString())  # Preserve decimal precision.
+        if isinstance(value, Map):
+            return dict((as_text(e.getKey()), json_value(e.getValue(), depth + 1))
+                        for e in value.entrySet())
+        if isinstance(value, Collection):
+            return [json_value(v, depth + 1) for v in value]
+        if hasattr(value, 'getClass') and value.getClass().isArray():
+            from java.lang.reflect import Array
+            return [json_value(Array.get(value, i), depth + 1) for i in range(Array.getLength(value))]
+    raise TypeError('Unsupported attribute type: ' + text_type(type(value)))
+
+
+def collect_attributes(ce, obj, names, item, layer_id, warnings):
+    available = set(as_text(name) for name in ce.getAttributeList(obj))
+    for name in names:
+        if name not in available:
+            continue
+        value = ce.getAttribute(obj, name)
+        try:
+            converted = json_value(value)
+            json.dumps(converted, ensure_ascii=False, allow_nan=False)
+            item['attributes'][name] = converted
+        except (TypeError, ValueError, OverflowError) as error:
+            warning = {'id': item['id'], 'name': item['name'], 'layerId': layer_id,
+                       'attribute': name, 'code': 'unsupported_attribute_value', 'reason': text_type(error)}
+            warnings.append(warning)
+            print(u'WARNING: attribute {0} omitted for {1} ({2}): {3}'.format(
+                name, item['name'], item['id'], text_type(error)))
+
+
+def load_config():
+    with io.open(os.path.join(ROOT, 'export_config.json'), encoding='utf-8-sig') as f:
+        return json.load(f)
+
+
+def runtime(config):
+    if config.get('osgeoRoot'):
+        candidates = [config['osgeoRoot']]
+    else:
+        candidates = [
+            os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs', 'OSGeo4W'),
+            os.path.join(os.environ.get('USERPROFILE', ''), 'AppData', 'Local', 'Programs', 'OSGeo4W'),
+            r'C:\OSGeo4W']
+        program_files = os.environ.get('ProgramW6432') or os.environ.get('ProgramFiles', r'C:\Program Files')
+        standalone = glob.glob(os.path.join(program_files, 'QGIS *'))
+        candidates.extend(sorted(standalone, reverse=True, key=lambda path: tuple(
+            int(part) for part in re.findall(r'\d+', os.path.basename(path)))))
+    root = next((p for p in candidates if os.path.isfile(os.path.join(p, 'bin', 'python.exe'))), None)
+    if not root:
+        raise RuntimeError('QGIS/OSGeo4W Python not found. Set osgeoRoot in export_config.json.')
+    exe = os.path.join(root, 'bin', 'python.exe')
+    apps = os.path.join(root, 'apps')
+    homes = sorted([os.path.join(apps, n) for n in os.listdir(apps)
+                    if n.startswith('Python') and os.path.isdir(os.path.join(apps, n))])
+    if not os.path.isfile(exe) or not homes:
+        raise RuntimeError('QGIS/OSGeo4W Python not found. Set osgeoRoot in export_config.json.')
+    env = dict(os.environ)
+    env['PYTHONHOME'] = homes[-1]
+    env.pop('PYTHONPATH', None)
+    env['PYTHONNOUSERSITE'] = '1'
+    env['PYTHONIOENCODING'] = 'utf-8'
+    env['PATH'] = os.path.join(root, 'bin') + os.pathsep + env.get('PATH', '')
+    env['PROJ_DATA'] = os.path.join(root, 'share', 'proj')
+    env['GDAL_DATA'] = os.path.join(root, 'share', 'gdal')
+    return exe, env
+
+
+def worker(exe, env, args):
+    # No shell: paths, spaces and Cyrillic are passed as separate arguments.
+    process = subprocess.Popen([exe, '-u', os.path.join(ROOT, 'build_package.py')] + args,
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for line in iter(process.stdout.readline, b''):
+        print(line.decode('utf-8', 'replace').rstrip())
+        sys.stdout.flush()
+    if process.wait():
+        raise RuntimeError('Package builder failed; see output above. Previous ZIP is unchanged.')
+
+
+def object_id(ce, obj):
+    value = ce.getOID(obj)
+    if not value:
+        raise RuntimeError('Object has no CityEngine OID: ' + as_text(ce.getName(obj)))
+    # getOID already includes the full sub-object suffix. Treat it as opaque:
+    # CityEngine 2025.0 getSubOID attempts int(suffix), which fails for ':a'.
+    # Appending getSubOID would also duplicate numeric suffixes (':2:2').
+    return as_text(value)
+
+
+def export_roots(ce, obj, static_root_ids=None):
+    # Native OBJ logs identify a static model by its associated start shape.
+    if ce.isStaticModel(obj):
+        roots = ce.getObjectsFrom(obj, ce.isShape)
+        if roots:
+            if static_root_ids is not None:
+                static_root_ids.update(object_id(ce, root) for root in roots)
+            return roots
+    return [obj]
+
+
+def selected_objects(ce, selection, objects_by_id=None, static_root_ids=None):
+    found = set()
+    for selection_index, selected in enumerate(selection):
+        number = selection_index + 1
+        if number == 1 or number % 100 == 0:
+            progress('Reading selection: %d / %d entries; %d object IDs found' %
+                     (number, len(selection), len(found)))
+        candidates = []
+        for predicate in (ce.isShape, ce.isStaticModel):
+            if predicate(selected):
+                candidates.append(selected)
+            candidates.extend(ce.getObjectsFrom(selected, predicate))
+        for candidate in candidates:
+            for obj in export_roots(ce, candidate, static_root_ids):
+                oid = object_id(ce, obj)
+                found.add(oid)
+                if objects_by_id is not None:
+                    objects_by_id[oid] = obj
+    progress('Selection ready: %d unique objects' % len(found))
+    return found
+
+
+def objects_by_layer(ce, objects):
+    grouped = {}
+    for obj in objects:
+        layer = ce.getLayer(obj)
+        if layer is None:
+            raise RuntimeError('Cannot determine layer for selected object: ' + object_id(ce, obj))
+        grouped.setdefault(object_id(ce, layer), []).append(obj)
+    return grouped
+
+
+def layer_objects(ce, layer, selected_by_layer=None, static_root_ids=None):
+    if selected_by_layer is not None:
+        return selected_by_layer.get(object_id(ce, layer), [])
+    found = {}
+    for predicate in (ce.isShape, ce.isStaticModel):
+        for obj in ce.getObjectsFrom(layer, predicate):
+            for root in export_roots(ce, obj, static_root_ids):
+                found[object_id(ce, root)] = root
+    return list(found.values())
+
+
+def geometry_kind(ce, obj, mode, static_root=False):
+    if static_root or ce.isStaticModel(obj):
+        if mode == 'shapes':
+            raise RuntimeError('Static models require auto/models mode, not shapes.')
+        return 'model'
+    return 'shape' if mode == 'shapes' or (mode == 'auto' and not ce.getRuleFile(obj)) else 'model'
+
+
+def obj_settings(settings_class, directory, geometry):
+    settings = settings_class()
+    settings.setOutputPath(directory)
+    settings.setBaseName('geometry')
+    settings.setExportGeometry(geometry)
+    settings.setGlobalOffset([0, 0, 0])
+    settings.setLocalOffset('NONE')
+    settings.setTerrainLayers(settings.TERRAIN_NONE)
+    settings.setTriangulateMeshes(True)
+    settings.setFacesWithHoles('TRIANGULATE_FACES_WITH_HOLES')
+    settings.setIncludeMaterials(False)
+    settings.setCollectTextures(False)
+    settings.setCreateTextureAtlases(False)
+    settings.setTextureCoordinates('NONE')
+    settings.setVertexNormals('NONE')
+    settings.setVertexPrecision(0.001)
+    settings.setWriteLog(True)
+    return settings
+
+
+def export_obj(ce, settings_class, obj, directory, geometry):
+    settings = obj_settings(settings_class, directory, geometry)
+    ce.export([obj], settings, False)
+    paths = []
+    for folder, _, names in os.walk(directory):
+        paths.extend(os.path.join(as_text(folder), as_text(n))
+                     for n in names if n.lower().endswith('.obj'))
+    if not paths:
+        raise RuntimeError('No OBJ produced for ' + as_text(ce.getName(obj)))
+    return sorted(paths)
+
+
+def read_native_log(log_path):
+    with open(log_path, 'rb') as source:
+        raw_log = source.read()
+    try:
+        return raw_log.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        # CityEngine also writes logs in the Windows code page. Jython's UTF-8
+        # replacement decoder can drop the rest of a line after invalid bytes.
+        if sys.platform.startswith('java'):
+            from java.lang import System
+            encoding = System.getProperty('native.encoding') or System.getProperty('file.encoding')
+        else:
+            import locale
+            encoding = locale.getpreferredencoding(False)
+        try:
+            return raw_log.decode(encoding or 'latin-1')
+        except (UnicodeDecodeError, LookupError):
+            # Keep the ASCII log structure for mesh matching if the code page is unknown.
+            return raw_log.decode('latin-1')
+
+
+def batch_file_map(log_path, expected_ids, skipped=None, retry_shapes=None):
+    """Use native log OIDs, never output filename order or non-unique names.
+
+    The text layout is verified against CityEngine 2025.0 export logs.
+    Refuse incomplete, merged or unknown mappings rather than mislabel polygons.
+    """
+    progress('Reading native export log: ' + log_path)
+    lines = read_native_log(log_path).split('\n')
+    initial = {}
+    empty_ids = set()
+    placeholder_ids = set()
+    expected = set(expected_ids)
+    file_records = []
+    section = None
+    current_file = None
+    collecting = False
+    for line_index, line in enumerate(lines):
+        if line_index and line_index % 10000 == 0:
+            progress('Parsing export log: %d / %d lines' % (line_index, len(lines)))
+        stripped = line.strip()
+        if stripped == 'Files created:':
+            section = 'files'
+            continue
+        if stripped == 'Initial shapes:' and section != 'files':
+            section = 'initial'
+            continue
+        if section == 'initial':
+            match = re.match(r"^\s*(\d+)\s*:\s*(.*?)\s+'(.*)'\s+OID\s+'([^']+)'\s*$", line)
+            if match:
+                index, status, name, oid = match.groups()
+                for following in lines[line_index + 1:]:
+                    if re.match(r'^\s*\d+\s*:', following) or not following.strip():
+                        break
+                    if not following[0].isspace():
+                        break
+                    if 'builtin:unknownasset' in following.lower():
+                        if skipped is None or oid not in expected:
+                            raise RuntimeError('CityEngine substituted a missing/unreadable asset with '
+                                               'builtin:unknownasset for OID ' + oid + '. Log: ' + log_path)
+                        if oid not in placeholder_ids:
+                            skipped.append({'id': oid, 'name': name, 'code': 'missing_asset_placeholder',
+                                            'reason': following.strip()})
+                        placeholder_ids.add(oid)
+                if status.strip() != 'OK':
+                    details = []
+                    for following in lines[line_index + 1:]:
+                        if not following.strip() or re.match(r'^\s*\d+\s*:', following):
+                            break
+                        if not following[0].isspace():
+                            break
+                        details.append(following.strip())
+                    detail = ' '.join(details)
+                    empty_reason = 'no valid meshes remain in geometry after cleanup'
+                    error_lines = [s for s in details if s != 'Generate errors:']
+                    if (skipped is not None and oid in expected and error_lines and
+                            all(empty_reason in s.lower() for s in error_lines)):
+                        empty_ids.add(oid)
+                        skipped.append({'id': oid, 'name': name,
+                                        'code': 'empty_geometry_after_cleanup', 'reason': detail})
+                    elif (retry_shapes is not None and oid in expected and error_lines and
+                          all('no rule file' in s.lower() for s in error_lines)):
+                        empty_ids.add(oid)
+                        retry_shapes.append({'id': oid, 'name': name,
+                                             'code': 'no_rule_file_shape_fallback', 'reason': detail})
+                    else:
+                        raise RuntimeError('CityEngine export failed for ' + oid + ': ' + status +
+                                           '. ' + detail + '. Log: ' + log_path)
+                if index in initial:
+                    raise RuntimeError('Duplicate shape index in native export log')
+                initial[index] = oid
+        elif section == 'files':
+            match = re.match(r"^\s*'(.+)':\s*$", line)
+            if match:
+                filename = match.group(1)
+                current_file = None
+                collecting = False
+                if filename.lower().endswith('.obj'):
+                    # The native text log can replace Cyrillic with '?', making
+                    # distinct filenames look identical. Keep each file record.
+                    current_file = {'filename': filename, 'indices': [], 'meshes': []}
+                    file_records.append(current_file)
+                continue
+            if stripped == 'Initial shapes:':
+                collecting = current_file is not None
+                continue
+            if collecting:
+                if re.match(r'^[\d,\s]+$', stripped) and stripped:
+                    current_file['indices'].extend(re.findall(r'\d+', stripped))
+                elif stripped:
+                    collecting = False
+            if current_file is not None:
+                mesh = re.match(r"^\s*\d+\s+'([^']*)'\s+'[^']*'\s+\d+\s*$", line)
+                if mesh:
+                    current_file['meshes'].append(mesh.group(1))
+    result = dict((oid, []) for oid in expected - empty_ids - placeholder_ids)
+    ignored_paths = set()
+    root = os.path.normcase(canonical_path(os.path.dirname(log_path)))
+    progress('Matching %d OBJ records to object IDs' % len(file_records))
+    paths = resolve_log_files(file_records, root, log_path)
+    for record, path in zip(file_records, paths):
+        filename, indices = record['filename'], record['indices']
+        if len(set(indices)) != 1 or indices[0] not in initial:
+            raise RuntimeError('OBJ does not identify exactly one start shape: ' + filename)
+        oid = initial[indices[0]]
+        if oid not in expected:
+            raise RuntimeError('Unexpected exported object ID: ' + oid)
+        if oid in placeholder_ids:
+            ignored_paths.add(os.path.normcase(path))
+            continue
+        if oid in empty_ids:
+            raise RuntimeError('Unexpected OBJ for a failed object: ' + oid)
+        result[oid].append(path)
+    missing = [oid for oid, paths in result.items() if not paths]
+    if missing:
+        raise RuntimeError('No unambiguous OBJ mapping for %d objects (first: %s). Log: %s' %
+                           (len(missing), missing[0], log_path))
+    # Detect unlisted OBJ files as well as missing objects.
+    actual = set()
+    for folder, _, names in os.walk(root):
+        actual.update(os.path.normcase(canonical_path(os.path.join(as_text(folder), as_text(n))))
+                      for n in names if n.lower().endswith('.obj'))
+    mapped = set(os.path.normcase(p) for paths in result.values() for p in paths)
+    if actual != mapped | ignored_paths:
+        raise RuntimeError('OBJ files differ from native export log: ' + log_path)
+    progress('File mapping ready: %d objects' % len(result))
+    return result
+
+
+def resolve_log_files(records, root, log_path):
+    """Recover lossy native filenames only from an exact, unique mesh signature."""
+    paths = []
+    missing = []
+    used = set()
+    for record in records:
+        # A lossy native filename may contain '?' (illegal on Windows).
+        # Java getCanonicalPath can throw for it, so first do a purely lexical
+        # containment check and test existence without canonicalizing the name.
+        path = os.path.normpath(os.path.join(root, record['filename']))
+        if not os.path.normcase(path).startswith(root + os.sep):
+            raise RuntimeError('Invalid OBJ path in export log: ' + record['filename'])
+        if os.path.isfile(path):
+            path = canonical_path(path)
+            if not os.path.normcase(path).startswith(root + os.sep):
+                raise RuntimeError('Invalid OBJ path in export log: ' + record['filename'])
+            key = os.path.normcase(path)
+            if key in used:
+                raise RuntimeError('Duplicate file in native export log: ' + record['filename'])
+            used.add(key)
+            paths.append(path)
+        else:
+            missing.append(len(paths))
+            paths.append(None)
+    if not missing:
+        return paths
+    progress('Recovering %d log filenames: reading OBJ mesh signatures' % len(missing))
+    signatures = {}
+    scanned = 0
+    for folder, _, names in os.walk(root):
+        for name in names:
+            path = canonical_path(os.path.join(as_text(folder), as_text(name)))
+            if not name.lower().endswith('.obj') or os.path.normcase(path) in used:
+                continue
+            meshes = []
+            with io.open(path, encoding='utf-8-sig', errors='replace') as source:
+                for line in source:
+                    match = re.match(r"^# mesh '(.+)' from geometry '", line)
+                    if match:
+                        meshes.append(match.group(1))
+            if meshes:
+                signatures.setdefault(tuple(sorted(meshes)), []).append(path)
+            scanned += 1
+            if scanned % 100 == 0:
+                progress('Read mesh signatures from %d OBJ files' % scanned)
+    for index in missing:
+        record = records[index]
+        signature = tuple(sorted(record['meshes']))
+        candidates = signatures.get(signature, []) if signature else []
+        if len(candidates) != 1 or os.path.normcase(candidates[0]) in used:
+            raise RuntimeError('No unique OBJ mesh match for native log filename: ' +
+                               record['filename'] + '. Log: ' + log_path)
+        paths[index] = candidates[0]
+        used.add(os.path.normcase(paths[index]))
+    progress('Recovered %d native log filenames by unique OBJ mesh signatures.' % len(missing))
+    return paths
+
+
+def export_batch(ce, settings_class, objects, items, directory, geometry, allow_shape_fallback=False):
+    settings = obj_settings(settings_class, directory, geometry)
+    # Native exporter handles all objects in one operation, producing a file per
+    # start shape. IDs come from geometry.log, not names or assumed sort order.
+    settings.setFileGranularity('START_SHAPE')
+    progress('CityEngine native export started: %d objects (%s). This call may take several minutes; '
+             'the next message appears when CityEngine returns.' % (len(objects), geometry))
+    started = time.time()
+    ce.export(objects, settings, False)
+    progress('CityEngine native export returned after %.1f s; checking files' % (time.time() - started))
+    skipped = []
+    retry_shapes = [] if allow_shape_fallback and geometry == 'MODEL_GEOMETRY' else None
+    mapping = batch_file_map(os.path.join(directory, 'geometry.log'),
+                             [item['id'] for item in items], skipped, retry_shapes)
+    for item in items:
+        if item['id'] in mapping:
+            item['obj'] = mapping[item['id']]
+    if retry_shapes:
+        retry_by_id = dict((item['id'], item) for item in retry_shapes)
+        retry_pairs = [(obj, item) for obj, item in zip(objects, items) if item['id'] in retry_by_id]
+        retry_directory = os.path.join(directory, 'shape_fallback')
+        os.makedirs(retry_directory)
+        print('WARNING: %d objects have no rule file; exporting their start shapes in one batch.' % len(retry_pairs))
+        skipped.extend(export_batch(ce, settings_class, [p[0] for p in retry_pairs],
+                                    [p[1] for p in retry_pairs], retry_directory, 'SHAPE_GEOMETRY'))
+        for obj, item in retry_pairs:
+            if 'obj' in item:
+                item['kind'] = 'shape'
+                item['fallback'] = retry_by_id[item['id']]
+    return skipped
+
+
+def export_shp(ce, settings_class, obj, path):
+    settings = settings_class()
+    settings.setFilename(path)
+    settings.set3DOptions('NONE')
+    ce.export([obj], settings, False)
+    if not os.path.isfile(path):
+        raise RuntimeError('No SHP produced for ' + as_text(ce.getName(obj)))
+
+
+def export_terrain_basemap(ce, settings_class, config, staging, crs):
+    if not config or 'terrainLayer' not in config:
+        return config
+    name = as_text(config['terrainLayer'])
+    layers = [layer for layer in ce.getObjectsFrom(ce.scene, ce.isMapLayer)
+              if as_text(ce.getName(layer)) == name]
+    if len(layers) != 1:
+        raise RuntimeError('Basemap needs exactly one map layer named: ' + name)
+    directory = os.path.join(staging, 'terrain_basemap')
+    os.makedirs(directory)
+    settings = obj_settings(settings_class, directory, 'MODEL_GEOMETRY')
+    settings.setTerrainLayers('TERRAIN_ALL_SELECTED')
+    settings.setTerrainMeshResolution([16, 16])
+    settings.setSimplifyTerrainMeshes(False)
+    settings.setFileGranularity('MEMORY_BUDGET')
+    settings.setMemoryBudget(0)
+    settings.setIncludeMaterials(True)
+    settings.setCollectTextures(True)
+    settings.setTextureCoordinates('FIRST')
+    settings.setTexcoordPrecision(0.00000001)
+    progress(u'Exporting terrain basemap with texture: {0}'.format(name))
+    ce.export(layers, settings, False)
+    paths = []
+    for folder, _, names in os.walk(directory):
+        paths.extend(os.path.join(as_text(folder), as_text(filename)) for filename in names
+                     if filename.lower().endswith('.obj'))
+    if len(paths) != 1:
+        raise RuntimeError('Terrain basemap requires one OBJ; got %d. Files: %s' % (len(paths), directory))
+    progress('Terrain texture exported; GDAL will prepare it during ZIP build')
+    return {'terrainObj': paths[0], 'sourceCrs': as_text(crs), 'layerName': name,
+            'maxSize': config.get('maxSize', 4096), 'attribution': config.get('attribution', '')}
+
+
+def run():
+    output_dir = os.path.join(ROOT, 'exports')
+    output = os.path.join(output_dir, 'citymap-' + time.strftime('%Y-%m-%d') + '.zip')
+    if sys.platform.startswith('java'):
+        from scripting import CE, OBJExportModelSettings, SHPExportShapeSettings
+    else:
+        from cityengine import CE, OBJExportModelSettings, SHPExportShapeSettings
+    config = load_config()
+    if config['scope'] not in ('selection', 'scene'):
+        raise ValueError('scope must be selection or scene')
+    if config['geometryMode'] not in ('auto', 'shapes', 'models'):
+        raise ValueError('geometryMode must be auto, shapes or models')
+    exe, env = runtime(config)
+    progress('Checking QGIS processing environment...')
+    worker(exe, env, ['--check'])
+    progress('QGIS check complete. Export continues: reading CityEngine scene and selection...')
+    ce = CE()
+    scene = ce.scene()
+    if not scene:
+        raise RuntimeError('Open a scene first.')
+    coord = ce.getSceneCoordSystem()
+    crs = config.get('sourceCrs') or (coord[0] if coord else None)
+    if not crs:
+        raise RuntimeError('Scene has no georeferenced CRS. Set it correctly before exporting.')
+    selection = ce.selection()
+    if config['scope'] == 'selection' and not selection:
+        raise RuntimeError('Select objects or layers, or set scope to scene in export_config.json.')
+    selected_by_id = {}
+    static_root_ids = set()
+    wanted = selected_objects(ce, selection, selected_by_id, static_root_ids) if config['scope'] == 'selection' else None
+    selected_by_layer = objects_by_layer(ce, selected_by_id.values()) if wanted is not None else None
+    job = {'scene': as_text(scene), 'sourceCrs': as_text(crs), 'layers': [], 'skippedLayers': [], 'skippedObjects': [],
+           'attributeWarnings': [],
+           'geometryMode': config['geometryMode'], 'scope': config['scope'],
+           'simplifyMeters': config['simplifyMeters'], 'calibration': None,
+           'basemap': config.get('basemap')}
+    if not os.path.isdir(output_dir):
+        try:
+            os.makedirs(output_dir)
+        except OSError:
+            if not os.path.isdir(output_dir):
+                raise
+    staging = tempfile.mkdtemp(prefix='citymap-', dir=output_dir)
+    progress('Intermediate files (kept on failure): ' + staging)
+    job['basemap'] = export_terrain_basemap(ce, OBJExportModelSettings, config.get('basemap'), staging, crs)
+    calibration_object = None
+    count = 0
+    progress('Reading scene layer list...')
+    layers = ce.getObjectsFrom(ce.scene, ce.isLayer)
+    progress('Scene contains %d layers' % len(layers))
+    for layer_number, layer in enumerate(layers):
+        progress(u'Layer {0}/{1}: {2}; reading objects...'.format(
+            layer_number + 1, len(layers), as_text(ce.getName(layer))))
+        layer_id = object_id(ce, layer)
+        supported = (ce.isStaticModelLayer(layer) or ce.isShapeLayer(layer) or ce.isGraphLayer(layer)
+                     or (selected_by_layer is not None and layer_id in selected_by_layer))
+        if not supported:
+            job['skippedLayers'].append({'name': as_text(ce.getName(layer)), 'reason': 'Non-polygon layer'})
+            continue
+        objects = layer_objects(ce, layer, selected_by_layer, static_root_ids)
+        entry = {'id': layer_id, 'name': as_text(ce.getName(layer)), 'visible': bool(ce.isVisible(layer)),
+                 'objects': []}
+        batches = {'shape': ([], []), 'model': ([], []), 'static': ([], [])}
+        seen = set()
+        progress('Reading metadata: 0 / %d layer objects' % len(objects))
+        last_metadata_progress = time.time()
+        for object_index, obj in enumerate(objects):
+            object_number = object_index + 1
+            if time.time() - last_metadata_progress >= 5:
+                progress('Reading metadata: %d / %d layer objects; %d collected in total' %
+                         (object_number - 1, len(objects), count))
+                last_metadata_progress = time.time()
+            oid = object_id(ce, obj)
+            if oid in seen or (wanted is not None and oid not in wanted):
+                continue
+            seen.add(oid)
+            count += 1
+            mode = config['geometryMode']
+            item = {'id': oid, 'name': as_text(ce.getName(obj)), 'attributes': {},
+                    'kind': geometry_kind(ce, obj, mode, oid in static_root_ids)}
+            collect_attributes(ce, obj, config.get('attributes', []), item, layer_id, job['attributeWarnings'])
+            batch_kind = 'static' if oid in static_root_ids or ce.isStaticModel(obj) else item['kind']
+            batches[batch_kind][0].append(obj)
+            batches[batch_kind][1].append(item)
+            entry['objects'].append(item)
+        progress('Layer metadata ready: %d objects selected for export' % len(entry['objects']))
+        if entry['objects']:
+            for kind in ('shape', 'model', 'static'):
+                batch_objects, batch_items = batches[kind]
+                if not batch_objects:
+                    continue
+                folder = os.path.join(staging, 'layer_%d_%s' % (layer_number, kind))
+                os.makedirs(folder)
+                progress(u'Export layer {0}: {1} objects ({2})'.format(entry['name'], len(batch_objects), kind))
+                skipped = export_batch(ce, OBJExportModelSettings, batch_objects, batch_items, folder,
+                                       'SHAPE_GEOMETRY' if kind == 'shape' else 'MODEL_GEOMETRY',
+                                       allow_shape_fallback=config['geometryMode'] == 'auto' and kind == 'model')
+                for warning in skipped:
+                    warning.update(layerId=layer_id, layerName=entry['name'])
+                    print(u'WARNING: skipped object {0} ({1}): {2}'.format(
+                        warning['name'], warning['id'], warning['code']))
+                job['skippedObjects'].extend(skipped)
+                if calibration_object is None:
+                    for obj, item in zip(batch_objects, batch_items):
+                        if 'obj' in item and ce.isShape(obj):
+                            calibration_object = obj
+                            break
+            entry['objects'] = [item for item in entry['objects'] if 'obj' in item]
+            if entry['objects']:
+                job['layers'].append(entry)
+            else:
+                job['skippedLayers'].append({'id': layer_id, 'name': entry['name'],
+                                             'reason': 'All objects have empty geometry after cleanup'})
+    if wanted is not None and count != len(wanted):
+        raise RuntimeError('Only %d of %d selected objects matched scene layers. Previous ZIP is unchanged.' %
+                           (count, len(wanted)))
+    if not job['layers']:
+        raise RuntimeError('No exportable polygons remain. Previous ZIP is unchanged.')
+    if any('obj' in item for layer in job['layers'] for item in layer['objects']):
+        # Compare native georeferenced SHP with zero-offset OBJ of the SAME start shape.
+        # Never guess offsets or flip axes silently for an arbitrary scene.
+        if calibration_object is None:
+            references = ce.getObjectsFrom(ce.scene, ce.isShape)
+            if references:
+                calibration_object = references[0]
+        if calibration_object is None:
+            raise RuntimeError('Model export needs one reference shape in the scene to verify OBJ georeferencing.')
+        folder = os.path.join(staging, 'calibration')
+        os.makedirs(folder)
+        shp = os.path.join(folder, 'reference.shp')
+        progress('Exporting reference SHP for coordinate verification...')
+        export_shp(ce, SHPExportShapeSettings, calibration_object, shp)
+        progress('Reference SHP ready. Exporting reference OBJ...')
+        paths = export_obj(ce, OBJExportModelSettings, calibration_object, folder, 'SHAPE_GEOMETRY')
+        progress('Reference exports ready')
+        job['calibration'] = {'shp': shp, 'obj': paths}
+    job_path = os.path.join(staging, 'job.json')
+    progress('Writing job metadata...')
+    with io.open(job_path, 'w', encoding='utf-8') as f:
+        f.write(json.dumps(job, ensure_ascii=False, allow_nan=False))
+    progress('Starting GeoJSON conversion and ZIP build: %d layers, %d objects' %
+             (len(job['layers']), sum(len(layer['objects']) for layer in job['layers'])))
+    worker(exe, env, ['--job', job_path, '--output', output])
+    # Only remove the exact directory created by this invocation, and only on success.
+    if not config.get('keepIntermediate', False):
+        progress('ZIP build complete. Removing intermediate files...')
+        import shutil
+        resolved_staging = os.path.normcase(canonical_path(staging))
+        resolved_output = os.path.normcase(canonical_path(output_dir))
+        if os.path.dirname(resolved_staging) != resolved_output:
+            raise RuntimeError('Refusing to remove intermediate directory outside exports: ' + staging)
+        shutil.rmtree(resolved_staging)
+    progress('READY: ' + output)
+    print('Unzip and open layers/*.geojson in QGIS to verify the real scene.')
+    return output
+
+
+if __name__ == '__main__':
+    run()

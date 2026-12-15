@@ -1,0 +1,15 @@
+{
+  "scope": "selection",
+  "geometryMode": "auto",
+  "sourceCrs": null,
+  "osgeoRoot": null,
+  "simplifyMeters": 0.05,
+  "attributes": ["name", "building", "height", "building__levels", "source", "ifc_guid",
+                 "address", "year_built", "description"],
+  "keepIntermediate": false,
+  "basemap": {
+    "terrainLayer": "Terrain Khab_City_terrain_EPSG32653",
+    "maxSize": 4096,
+    "attribution": ""
+  }
+}
