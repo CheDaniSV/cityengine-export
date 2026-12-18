@@ -2,13 +2,12 @@
 from collections import defaultdict
 from hashlib import sha256
 from io import BytesIO
-from pathlib import Path
 import math
 
 import numpy as np
 from PIL import Image, ImageChops
 from pyproj import Transformer
-from shapely import polygons, union_all, transform, get_parts
+from shapely import polygons, union_all, transform, get_parts, from_wkb
 from shapely.affinity import translate
 from shapely.geometry import Polygon, mapping
 
@@ -45,26 +44,10 @@ def materials(file):
     return result
 
 
-def mesh(file, with_materials):
-    vertices, uv, library, name = [], [], {}, ""
-    groups = defaultdict(list)
-    for key, value in records(file):
-        if key == "v":
-            x, y, z = map(float, value.split())
-            vertices.append((x, -z, y))
-        elif key == "vt":
-            uv.append(tuple(map(float, value.split()[:2])))
-        elif key == "mtllib" and with_materials:
-            library.update(materials(sibling(file, value)))
-        elif key == "usemtl" and with_materials:
-            name = value
-        elif key == "f" and len(value.split()) == 3:
-            for token in value.split():
-                fields = token.split("/")
-                i = int(fields[0])
-                t = int(fields[1]) if len(fields) > 1 and fields[1] else 0
-                tex = uv[t - 1 if t > 0 else t] if t else (0, 0)
-                groups[name].append(vertices[i - 1 if i > 0 else i] + tex)
+def mesh(file, libraries, groups):
+    library = {}
+    for value in libraries:
+        library.update(materials(sibling(file, value)))
     for name, points in groups.items():
         mat = library[name] if name else {}
         rgba = (*mat.get("color", (.72, .75, .78)), mat.get("opacity", 1))
@@ -174,34 +157,59 @@ def tile_index(surfaces, west, north, limit):
     raise ValueError("Layer outside the tile grid")
 
 
-def render_tiles(archive, prefix, surfaces, west, north):
-    # Only one full-resolution depth buffer is needed, even for a very long road.
+def render_tiles(archive, prefix, surfaces, west, north, processing):
+    # Each active worker owns one depth buffer; the ZIP has a single writer.
     remaining = 4096 - len(archive.namelist())
     zoom, size, origin, buckets = tile_index(surfaces, west, north, min(900, max(4, remaining // 3)))
     highest = zoom
     lowest = min(12, highest)
     paths = {}
 
-    def store(x, y, image):
-        if image.getbbox() is None:
+    def store(x, y, raw):
+        if not raw:
             return
         path = f"{prefix}-{zoom}-{x}-{y}.png"
-        archive.writestr(path, tile_png(image), compress_type=0)
+        archive.writestr(path, raw, compress_type=0)
         paths[zoom, x, y] = path
 
-    for n, ((x, y), groups) in enumerate(buckets.items()):
-        if n % 50 == 0:
-            print(f"2D tiles: {n} / {len(buckets)} (z{zoom})", flush=True)
+    textures = []
+    for _, _, texture in surfaces:
+        if texture is None:
+            textures.append(bytes(32))
+        else:
+            key = sha256(repr(texture.shape).encode())
+            key.update(texture)
+            textures.append(key.digest())
+
+    def draw(parts):
         # Two samples per axis, then average premultiplied RGBA to antialias thin markings.
         depth = np.full((2*TILE, 2*TILE), -np.inf)
         canvas = np.zeros((*depth.shape, 4), dtype=np.uint8)
+        for local, color, texture in parts:
+            paint(canvas, depth, local, color, texture)
+        image = Image.fromarray(canvas).resize((TILE, TILE), Image.Resampling.BOX)
+        return tile_png(image) if image.getbbox() else b""
+
+    def render(bucket):
+        (x, y), groups = bucket
+        parts = []
+        key = sha256(str(TILE).encode())
         for group, indices in groups.items():
             triangles, color, texture = surfaces[group]
             local = triangles[indices]
             local[:, :, :2] += origin - np.array([x, y]) * size
             local[:, :, :2] *= 2*TILE / size
-            paint(canvas, depth, local, color, texture)
-        store(x, y, Image.fromarray(canvas).resize((TILE, TILE), Image.Resampling.BOX))
+            key.update(len(local).to_bytes(8, "little"))
+            key.update(local)
+            key.update(bytes(color))
+            key.update(textures[group])
+            parts.append((local, color, texture))
+        return x, y, processing.cached("tile", key.digest(), lambda: draw(parts))
+
+    for n, (x, y, raw) in enumerate(processing.ordered(render, buckets.items())):
+        if n % 50 == 0:
+            print(f"2D tiles: {n} / {len(buckets)} (z{zoom})", flush=True)
+        store(x, y, raw)
     if not paths:
         raise ValueError("Empty 2D render: " + prefix)
     # Read previously compressed tiles back one at a time instead of retaining a full mosaic.
@@ -218,7 +226,8 @@ def render_tiles(archive, prefix, surfaces, west, north):
                             half = TILE//2
                             rgba = image.convert("RGBA")
                             parent.paste(rgba.resize((half, half), Image.Resampling.BOX), (i*half, j*half))
-            store(x, y, parent)
+            if parent.getbbox():
+                store(x, y, tile_png(parent))
     return dict(tiles=prefix, minZoom=lowest, maxZoom=highest)
 
 
@@ -240,7 +249,8 @@ def write_model(archive, prefix, binary, origin, parts):
 
 
 class Visuals:
-    def __init__(self, layer, crs):
+    def __init__(self, layer, crs, processing):
+        self.processing = processing
         self.states = layer["components"]
         self.to_map = Transformer.from_crs(crs, 3857, always_xy=True)
         self.to_geo = Transformer.from_crs(3857, 4326, always_xy=True)
@@ -250,24 +260,35 @@ class Visuals:
     def wants(self, key):
         return self.states.get(key, "omit") != "omit"
 
-    def add(self, item, footprint):
-        visual = self.wants("render2d") or self.wants("model3d")
-        if not visual and not self.wants("shadows"):
-            return
-        chunks = [pair for path in item["obj"] for pair in mesh(Path(path), visual)]
-        vertices = np.concatenate([data[:, :3] for _, data in chunks])
+    def prepare(self, item, footprint, chunks):
+        shadow = None
         if self.wants("shadows"):
+            vertices = np.concatenate([data[:, :3] for _, data in chunks])
             height = item.get("shadowHeight", item.get("attributes", {}).get("height"))
             try:
                 height = float(height)
             except (TypeError, ValueError):
                 height = None
-            self.shadows.append(projected_shadow(vertices, footprint, height))
-            self.outlines.append(footprint)
-        if visual:
-            for material, data in chunks:
+            key = sha256(footprint.wkb)
+            key.update(repr((height, SUN)).encode())
+            key.update(vertices)
+            with self.processing.measure("shadowWorker"):
+                shadow = from_wkb(self.processing.cached("shadow", key.digest(),
+                    lambda: projected_shadow(vertices, footprint, height).wkb))
+        if self.wants("render2d") or self.wants("model3d"):
+            for _, data in chunks:
                 data[:, 0], data[:, 1] = self.to_map.transform(data[:, 0], data[:, 1], errcheck=True)
-                self.groups[material].append(data)
+        else:
+            chunks = []
+        return shadow, chunks
+
+    def add(self, footprint, prepared):
+        shadow, chunks = prepared
+        if shadow is not None:
+            self.shadows.append(shadow)
+            self.outlines.append(footprint)
+        for material, data in chunks:
+            self.groups[material].append(data)
 
     def write(self, archive, digest, converter, encode):
         result = {}
@@ -275,7 +296,17 @@ class Visuals:
         if self.wants("geometry"):
             result["geometry"] = {}
         if self.shadows:
-            shadow = union_all(self.shadows, grid_size=.02).difference(union_all(self.outlines)).simplify(.12)
+            with self.processing.measure("mergeShadows"):
+                key = sha256()
+                for shadow, outline in zip(self.shadows, self.outlines):
+                    key.update(shadow.wkb)
+                    key.update(outline.wkb)
+
+                def merge():
+                    projected = union_all(self.shadows, grid_size=.02)
+                    return projected.difference(union_all(self.outlines)).simplify(.12).wkb
+
+                shadow = from_wkb(self.processing.cached("mergedShadows", key.digest(), merge))
             if shadow.geom_type == "GeometryCollection":
                 shadow = union_all([g for g in get_parts(shadow) if g.area > 0])
             if shadow.area > 0:
@@ -308,7 +339,9 @@ class Visuals:
             if self.wants("model3d"):
                 part = dict(count=len(data), color=color)
                 if texture:
-                    raw = png(texture)
+                    key = sha256(repr(texture.size).encode())
+                    key.update(texture.tobytes())
+                    raw = self.processing.cached("texture", key.digest(), lambda: png(texture))
                     path = "visuals/" + sha256(raw).hexdigest() + ".png"
                     if path not in archive.namelist():
                         archive.writestr(path, raw)
@@ -321,7 +354,8 @@ class Visuals:
                 surfaces.append((data.reshape(-1, 3, 5), color, np.asarray(texture) if texture else None))
         if self.wants("render2d"):
             corners = [(west, north), (east, north), (east, south), (west, south)]
-            result["render2d"] = render_tiles(archive, prefix, surfaces, west, north)
+            with self.processing.measure("tiles"):
+                result["render2d"] = render_tiles(archive, prefix, surfaces, west, north, self.processing)
             result["render2d"]["coordinates"] = [self.to_geo.transform(*p) for p in corners]
         if self.wants("model3d"):
             result["model3d"] = write_model(archive, prefix, binary, [lon, lat], parts)

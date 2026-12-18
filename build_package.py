@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
+from time import perf_counter
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -20,7 +22,7 @@ if os.name == 'nt' and hasattr(os, 'add_dll_directory'):
 import numpy as np
 from osgeo import ogr
 from pyproj import CRS, Transformer
-from shapely import make_valid, polygons, union_all, transform, segmentize
+from shapely import make_valid, polygons, union_all, transform, segmentize, from_wkb
 from shapely.geometry import shape, mapping, Polygon, MultiPolygon
 from shapely.geometry.polygon import orient
 
@@ -78,7 +80,7 @@ def read_shp(path, expected_crs, native_scene_export=False):
     return polygonal(union_all(parts))
 
 
-def read_obj_projection(paths):
+def read_obj_projection(paths, processing=None, meshes=None, with_materials=False):
     """Read only the triangulated v/f subset emitted by our native OBJ settings.
 
     We deliberately reject ngons rather than invent a fan that could fill holes.
@@ -86,9 +88,20 @@ def read_obj_projection(paths):
     This convention is checked against a native SHP before any model is packed.
     """
     chunks = []
+    sources = []
+    digest = hashlib.sha256()
+
+    def collect(triangles):
+        data = np.asarray(triangles, dtype=float)[:, :, :2].copy()
+        digest.update(len(data).to_bytes(4, 'little'))
+        digest.update(data)
+        chunks.append(data)
+
     for path in paths:
         vertices = []
         triangles = []
+        uv, libraries, name = [], [], ''
+        groups = defaultdict(list)
         with open(path, encoding='utf-8-sig', errors='strict') as source:
             for line_number, line in enumerate(source, 1):
                 fields = line.split('#', 1)[0].split()
@@ -100,28 +113,56 @@ def read_obj_projection(paths):
                     xyz = [float(v) for v in fields[1:]]
                     if not all(math.isfinite(v) for v in xyz):
                         raise ValueError('Non-finite OBJ vertex')
-                    vertices.append([xyz[0], -xyz[2]])
+                    vertices.append((xyz[0], -xyz[2], xyz[1]))
+                elif fields[0] == 'vt' and with_materials:
+                    uv.append(tuple(map(float, fields[1:3])))
+                elif fields[0] in ('mtllib', 'usemtl') and with_materials and len(fields) > 1:
+                    value = line.partition('#')[0].strip().split(None, 1)[1]
+                    if fields[0] == 'mtllib':
+                        libraries.append(value)
+                    else:
+                        name = value
                 elif fields[0] == 'f':
                     if len(fields) > 4:
                         raise ValueError(f'OBJ must be triangulated: {path}:{line_number}')
                     face = []
                     for field in fields[1:]:
-                        index = int(field.split('/')[0])
+                        indices = field.split('/')
+                        index = int(indices[0])
                         if index == 0 or index > len(vertices) or index < -len(vertices):
                             raise ValueError('Invalid OBJ vertex index')
                         face.append(vertices[index - 1 if index > 0 else index])
+                        if meshes is not None and len(fields) == 4:
+                            t = int(indices[1]) if with_materials and len(indices) > 1 and indices[1] else 0
+                            tex = uv[t - 1 if t > 0 else t] if t else (0, 0)
+                            groups[name].append(face[-1] + tex)
                     if len(face) < 3:
                         continue  # Native exporter can emit f 1 2 for a collapsed edge.
                     triangles.append(face)
                     if len(triangles) >= 10000:
-                        chunks.append(union_triangles(triangles))
+                        collect(triangles)
                         triangles = []
         if triangles:
-            chunks.append(union_triangles(triangles))
-    merged = union_all(chunks)
-    if merged.is_empty or merged.area <= 0:
-        raise EmptyFootprint('OBJ has no non-zero area in top view')
-    return polygonal(merged)
+            collect(triangles)
+        if meshes is not None:
+            sources.append((Path(path), libraries, groups))
+
+    def project():
+        merged = union_all([union_triangles(chunk) for chunk in chunks])
+        if merged.is_empty or merged.area <= 0:
+            raise EmptyFootprint('OBJ has no non-zero area in top view')
+        return polygonal(merged)
+
+    if processing:
+        with processing.measure('projectionWorker'):
+            footprint = from_wkb(processing.cached('footprint', digest.digest(), lambda: project().wkb))
+    else:
+        footprint = project()
+    if meshes is not None:
+        from visuals import mesh
+        for source in sources:
+            meshes.extend(mesh(*source))
+    return footprint
 
 
 def union_triangles(triangles):
@@ -217,6 +258,17 @@ def prepare_basemap(config, extra_files=None):
 
 
 def build(job, output):
+    from processing import Processing
+    processing = Processing(job, output)
+    try:
+        manifest = build_package(job, output, processing)
+    finally:
+        processing.close()
+    processing.report()
+    return manifest
+
+
+def build_package(job, output, processing):
     print('Preparing GeoJSON and ZIP: checking CRS and input metadata...', flush=True)
     crs = CRS.from_user_input(job['sourceCrs'])
     if not crs.is_projected or any(abs(axis.unit_conversion_factor - 1) > 1e-9 for axis in crs.axis_info[:2]):
@@ -235,7 +287,8 @@ def build(job, output):
         print('Coordinate verification complete', flush=True)
     converter = Transformer.from_crs(crs, 'EPSG:4326', always_xy=True, allow_ballpark=False)
     basemap_files = {}
-    basemap, image_path = prepare_basemap(job.get('basemap'), basemap_files)
+    with processing.measure('basemap'):
+        basemap, image_path = prepare_basemap(job.get('basemap'), basemap_files)
     fallback_objects = [dict(item['fallback'], layerId=layer['id'], layerName=layer['name'])
                         for layer in job['layers'] for item in layer['objects'] if item.get('fallback')]
     manifest = {'format': 'citymap', 'formatVersion': 1,
@@ -270,9 +323,22 @@ def build(job, output):
                 visuals = None
                 if 'components' in layer:
                     from visuals import Visuals
-                    visuals = Visuals(layer, crs)
+                    visuals = Visuals(layer, crs, processing)
                 feature_ids = set()
-                for item_number, item in enumerate(layer['objects']):
+                visual = visuals and (visuals.wants('render2d') or visuals.wants('model3d'))
+
+                def prepare(item):
+                    if 'obj' not in item:
+                        return item, None, None
+                    meshes = [] if visual or (visuals and visuals.wants('shadows')) else None
+                    try:
+                        footprint = read_obj_projection(item['obj'], processing, meshes, visual)
+                    except EmptyFootprint as error:
+                        return item, error, None
+                    return item, footprint, visuals.prepare(item, footprint, meshes) if visuals else None
+
+                started = perf_counter()
+                for item_number, (item, geometry, prepared) in enumerate(processing.ordered(prepare, layer['objects'])):
                     if item_number % 250 == 0:
                         print('Processing %s: %d / %d' % (layer['name'], item_number, len(layer['objects'])), flush=True)
                     if item['id'] in feature_ids:
@@ -280,20 +346,19 @@ def build(job, output):
                     feature_ids.add(item['id'])
                     if item['kind'] not in ('shape', 'model'):
                         raise ValueError('Unsupported object kind: ' + str(item['kind']))
-                    if 'obj' in item:
-                        try:
-                            geometry = read_obj_projection(item['obj'])
-                        except EmptyFootprint as error:
-                            manifest['skippedObjects'].append({
-                                'id': item['id'], 'name': item['name'], 'layerId': identifier,
-                                'layerName': layer['name'], 'code': 'zero_area_top_view', 'reason': str(error)})
-                            continue
-                    elif item['kind'] == 'shape':
+                    if isinstance(geometry, EmptyFootprint):
+                        manifest['skippedObjects'].append({
+                            'id': item['id'], 'name': item['name'], 'layerId': identifier,
+                            'layerName': layer['name'], 'code': 'zero_area_top_view', 'reason': str(geometry)})
+                        continue
+                    if geometry is None:
+                        if item['kind'] != 'shape':
+                            raise ValueError('Model has no OBJ geometry: ' + item['id'])
+                        if visual or (visuals and visuals.wants('shadows')):
+                            raise ValueError('Visual components require OBJ geometry: ' + item['id'])
                         geometry = read_shp(item['shp'], crs)
-                    else:
-                        raise ValueError('Model has no OBJ geometry: ' + item['id'])
-                    if visuals:
-                        visuals.add(item, geometry)
+                    if prepared:
+                        visuals.add(geometry, prepared)
                     geometry = polygonal(geometry.simplify(tolerance, preserve_topology=True))
                     repairs = []
                     geometry = wgs84_geometry(geometry, converter, repairs)
@@ -304,12 +369,14 @@ def build(job, output):
                     features.append({'type': 'Feature', 'id': item['id'], 'properties': properties,
                                      'geometry': mapping(geometry) if not visuals or visuals.wants('geometry') else None})
                     bounds.append(geometry.bounds)
+                processing.times['objects'] += perf_counter() - started
                 if not features:
                     manifest['skippedLayers'].append({'id': identifier, 'name': layer['name'],
                                                        'reason': 'No non-zero area in top view'})
                     continue
                 digest = hashlib.sha256(identifier.encode('utf-8')).hexdigest()
-                components = visuals.write(archive, digest, converter, json_bytes) if visuals else None
+                with processing.measure('visuals'):
+                    components = visuals.write(archive, digest, converter, json_bytes) if visuals else None
                 if visuals and not components:
                     raise ValueError('No requested components available for ' + layer['name'])
                 if visuals and visuals.wants('shadows') and 'shadows' not in components:
@@ -346,7 +413,7 @@ def build(job, output):
                 'fallbackObjectCount': len(fallback_objects), 'fallbackObjects': fallback_objects,
                 'repairedObjects': repaired_objects, 'attributeWarnings': job.get('attributeWarnings', [])}))
         print('ZIP written. Checking archive integrity...', flush=True)
-        with zipfile.ZipFile(temporary) as archive:
+        with processing.measure('verify'), zipfile.ZipFile(temporary) as archive:
             if any('components' in layer for layer in manifest['layers']):
                 check_limits(archive, manifest, os.stat(temporary).st_size)
             if archive.testzip() is not None:

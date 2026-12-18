@@ -746,6 +746,9 @@ def run_export(status):
     if config.get('showProgressDialog', config.get('showComponentDialog', True)):
         status.start(exe, env)
     settings_by_id = dict((row['id'], row['states']) for row in choices)
+    export_started = time.time()
+    job['workers'] = config.get('workers', 0)
+    job['cache'] = config.get('cache', True)
     staging = tempfile.mkdtemp(prefix='citymap-', dir=output_dir)
     progress('Intermediate files (kept on failure): ' + staging)
     status.send(u'Подготовка подложки')
@@ -856,6 +859,7 @@ def run_export(status):
         progress('Reference exports ready')
         job['calibration'] = {'shp': shp, 'obj': paths}
     job_path = os.path.join(staging, 'job.json')
+    job['cityEngineSeconds'] = round(time.time() - export_started, 3)
     progress('Writing job metadata...')
     with io.open(job_path, 'w', encoding='utf-8') as f:
         f.write(json.dumps(job, ensure_ascii=False, allow_nan=False))

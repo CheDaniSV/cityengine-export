@@ -115,6 +115,107 @@ class PackageTests(unittest.TestCase):
             package.build(self.job, self.output)
         self.assertEqual(previous, self.output.read_bytes())
 
+    def test_cache_corruption_and_unavailable_database(self):
+        from processing import Processing
+        import sqlite3
+        cache = Processing({}, self.output)
+        try:
+            self.assertEqual(cache.cached('test', b'k', lambda: b'ok'), b'ok')
+        finally:
+            cache.close()
+        db = self.root / '.citymap-cache' / 'data.sqlite'
+        connection = sqlite3.connect(db)
+        try:
+            connection.execute('UPDATE cache SET value=?', (b'bad',))
+            connection.commit()
+        finally:
+            connection.close()
+        cache = Processing({}, self.output)
+        try:
+            self.assertEqual(cache.cached('test', b'k', lambda: b'fresh'), b'fresh')
+        finally:
+            cache.close()
+        db.write_bytes(b'broken database')
+        self.assertEqual(package.build(self.job, self.output)['featureCount'], 1)
+
+    def test_single_obj_read_and_changed_height(self):
+        from unittest.mock import patch
+        obj = self.root / 'flat.obj'
+        obj.write_text('v 500000 0 -5350000\nv 500010 0 -5350000\n'
+                       'v 500010 0 -5350010\nf -3 -2 -1\n')
+        rect = Polygon([(500000, 5350000), (500010, 5350000),
+                        (500010, 5350010), (500000, 5350010)])
+        write_shp(self.root / 'ref.shp', rect)
+        write_obj(self.root / 'ref.obj', rect)
+        self.job['calibration'] = dict(shp=str(self.root / 'ref.shp'), obj=[str(self.root / 'ref.obj')])
+        layer = self.job['layers'][0]
+        layer['components'] = dict(geometry='on', shadows='on', model3d='hidden')
+        item = layer['objects'][0]
+        item.update(obj=[str(obj)], shadowHeight=3)
+        areas = []
+        for height in (3, 10):
+            item['shadowHeight'] = height
+            with patch('builtins.open', wraps=open) as opened, \
+                    patch.object(Path, 'open', autospec=True, side_effect=Path.open) as path_open:
+                result = package.build(self.job, self.output)
+                reads = [call for call in opened.call_args_list + path_open.call_args_list
+                         if call.args and str(call.args[0]) == str(obj)]
+                self.assertEqual(len(reads), 1)
+            path = result['layers'][0]['components']['shadows']['path']
+            with zipfile.ZipFile(self.output) as z:
+                areas.append(shape(json.loads(z.read(path))).area)
+        self.assertGreater(areas[1], areas[0])
+
+    def test_parallel_cache_and_texture_change(self):
+        from PIL import Image
+        from unittest.mock import patch
+        rect = Polygon([(500000, 5350000), (500012, 5350000),
+                        (500012, 5350012), (500000, 5350012)])
+        write_shp(self.root / 'reference.shp', rect)
+        write_obj(self.root / 'reference.obj', rect)
+        self.job['calibration'] = dict(shp=str(self.root / 'reference.shp'),
+                                       obj=[str(self.root / 'reference.obj')])
+        layer = self.job['layers'][0]
+        layer['components'] = dict(geometry='hidden', shadows='on', render2d='on', model3d='hidden')
+        layer['objects'] = []
+        (self.root / 'paint.mtl').write_text('newmtl paint\nmap_Kd paint.png\n')
+        texture = self.root / 'paint.png'
+        Image.new('RGB', (4, 4), 'red').save(texture)
+        for i in range(3):
+            obj = self.root / f'{i}.obj'
+            write_obj(obj, rect, offset=i*35)
+            obj.write_text('mtllib paint.mtl\nusemtl paint\n' + obj.read_text())
+            layer['objects'].append(dict(id=str(i), name='test', obj=[str(obj)], kind='model'))
+
+        def run(workers=3, cache=True):
+            manifest = package.build(dict(self.job, workers=workers, cache=cache), self.output)
+            manifest.pop('createdAt')
+            with zipfile.ZipFile(self.output) as z:
+                files = {path: z.read(path) for path in z.namelist() if path != 'manifest.json'}
+            return manifest, files
+
+        expected = run(1, False)
+        self.assertEqual(expected, run())
+        with patch('build_package.union_triangles', wraps=package.union_triangles) as project, \
+                patch('visuals.projected_shadow', side_effect=AssertionError), \
+                patch('visuals.paint', side_effect=AssertionError):
+            self.assertEqual(expected, run())
+            self.assertEqual(project.call_count, 1)  # Calibration is always repeated.
+        profile = json.loads(self.output.with_suffix('.profile.json').read_text())
+        self.assertEqual(profile['cache']['shadowHits'], 3)
+        self.assertGreater(profile['cache']['tileHits'], 0)
+        Image.new('RGB', (4, 4), 'blue').save(texture)
+        changed = run()
+        self.assertEqual(changed, run(1, False))
+        self.assertTrue(any('-21-' in k and changed[1][k] != v for k, v in expected[1].items()))
+        write_obj(self.root / '0.obj', rect, offset=2)
+        self.assertEqual(run(), run(1, False))
+        previous = self.output.read_bytes()
+        (self.root / '1.obj').write_text('v 0 0 0\nf 1 2 3')
+        with self.assertRaisesRegex(ValueError, 'Invalid OBJ vertex index'):
+            run()
+        self.assertEqual(previous, self.output.read_bytes())
+
     def test_component_subsets(self):
         rectangle = Polygon(self.polygon.exterior)
         write_shp(self.root / 'reference.shp', rectangle)
