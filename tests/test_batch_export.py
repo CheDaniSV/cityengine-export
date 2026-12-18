@@ -21,6 +21,18 @@ class Settings:
 
 
 class BatchTests(unittest.TestCase):
+    def test_worker_failure_includes_reason_and_log(self):
+        import io
+        with patch.object(exporter.subprocess, 'Popen') as start:
+            process = start.return_value
+            process.stdout = io.BytesIO('Processing Roads: 1 / 1\nОшибка размера ZIP\n'.encode())
+            process.wait.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, 'Ошибка размера ZIP') as raised:
+                exporter.worker('python', {}, ['--job', str(self.root / 'job.json')])
+            log = self.root / 'build.log'
+            self.assertIn(str(log), str(raised.exception))
+            self.assertIn('Processing Roads', log.read_text('utf8'))
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)

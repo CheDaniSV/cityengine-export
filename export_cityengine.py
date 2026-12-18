@@ -193,11 +193,25 @@ class ExportStatus(object):
 
 
 def worker(exe, env, args, status=None):
+    if '--job' in args:
+        log_path = os.path.join(os.path.dirname(args[args.index('--job') + 1]), 'build.log')
+        with io.open(log_path, 'w', encoding='utf-8') as log:
+            return run_builder(exe, env, args, status, log)
+    return run_builder(exe, env, args, status, None)
+
+
+def run_builder(exe, env, args, status, log):
     # No shell: paths, spaces and Cyrillic are passed as separate arguments.
     process = subprocess.Popen([exe, '-u', os.path.join(ROOT, 'build_package.py')] + args,
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    last = u''
     for line in iter(process.stdout.readline, b''):
         text = line.decode('utf-8', 'replace').rstrip()
+        if text:
+            last = text
+        if log:
+            log.write(text + u'\n')
+            log.flush()
         print(text)
         sys.stdout.flush()
         if status:
@@ -209,8 +223,13 @@ def worker(exe, env, args, status=None):
                 status.send(u'Проверка целостности ZIP')
             elif text.startswith('ZIP integrity OK.'):
                 status.send(u'Сохранение проверенного ZIP')
-    if process.wait():
-        raise RuntimeError('Package builder failed; see output above. Previous ZIP is unchanged.')
+    process.stdout.close()
+    code = process.wait()
+    if code:
+        message = u'Сборка остановлена (код {0}).\n{1}'.format(code, last[:900])
+        if log:
+            message += u'\n\nЖурнал сборки\n' + as_text(log.name)
+        raise RuntimeError(message)
 
 
 def object_id(ce, obj):

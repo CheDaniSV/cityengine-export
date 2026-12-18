@@ -14,6 +14,28 @@ from shapely.geometry import Polygon, shape
 from shapely import transform
 
 
+class WebsiteLimits(unittest.TestCase):
+    def test_size_error_names_limit(self):
+        from io import BytesIO
+        with zipfile.ZipFile(BytesIO(), 'w') as archive:
+            archive.writestr('manifest.json', '{}')
+            with self.assertRaisesRegex(ValueError, 'ZIP.*257.00.*256'):
+                package.check_limits(archive, {'layers': []}, 257*1024**2)
+
+    def test_model_file_boundaries(self):
+        from visuals import write_model
+        from unittest.mock import Mock, patch
+        archive = Mock()
+        data = bytearray(range(180))
+        with patch('visuals.MODEL_FILE_LIMIT', 120):
+            model = write_model(archive, 'visuals/a', data, [0, 0], [])
+        chunks = [call.args for call in archive.writestr.call_args_list]
+        self.assertEqual(model['continuations'], ['visuals/a_1.bin'])
+        self.assertEqual([name for name, _ in chunks], [model['path'], *model['continuations']])
+        self.assertEqual([len(chunk) for _, chunk in chunks], [120, 60])
+        self.assertEqual(b''.join(chunk for _, chunk in chunks), data)
+
+
 def write_shp(path, polygon):
     driver = ogr.GetDriverByName('ESRI Shapefile')
     dataset = driver.CreateDataSource(str(path))

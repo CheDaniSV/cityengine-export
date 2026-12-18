@@ -348,23 +348,7 @@ def build(job, output):
         print('ZIP written. Checking archive integrity...', flush=True)
         with zipfile.ZipFile(temporary) as archive:
             if any('components' in layer for layer in manifest['layers']):
-                sizes = [entry.file_size for entry in archive.infolist()]
-                pixels = 0
-                for entry in archive.infolist():
-                    # The site loads 512px XYZ tiles on demand. Only count resident model textures.
-                    if entry.filename.startswith('visuals/') and entry.filename.endswith('.png') and '-' not in entry.filename:
-                        with archive.open(entry) as source:
-                            header = source.read(24)
-                            pixels += int.from_bytes(header[16:20], 'big') * int.from_bytes(header[20:24], 'big')
-                if pixels > 128*1024**2:
-                    raise ValueError('Too many image pixels for the website. Reduce textures or 2D layers.')
-                if (os.stat(temporary).st_size > 256*1024**2 or sum(sizes) > 512*1024**2
-                        or len(manifest['layers']) > 128 or archive.getinfo('manifest.json').file_size > 4*1024**2
-                        or any(e.file_size > 64*1024**2 for e in archive.infolist() if e.filename.endswith('.geojson'))
-                        or any(len(l.get('components', {}).get('model3d', {}).get('parts', [])) > 8192
-                               for l in manifest['layers'])
-                        or max(sizes) > 128*1024**2 or len(sizes) > 4096):
-                    raise ValueError('Package exceeds website limits. Reduce layers or omit heavy components.')
+                check_limits(archive, manifest, os.stat(temporary).st_size)
             if archive.testzip() is not None:
                 raise ValueError('ZIP integrity check failed')
         print('ZIP integrity OK. Saving final package...', flush=True)
@@ -384,6 +368,43 @@ def build(job, output):
         print('WARNING: %d attributes omitted; geometry retained. See export-report.json.' %
               manifest['attributeWarningCount'], flush=True)
     return manifest
+
+
+def check_limits(archive, manifest, compressed_size):
+    mb = 1024**2
+    files = archive.infolist()
+    errors = []
+
+    def limit(label, actual, maximum, unit=1):
+        if actual > maximum * unit:
+            value = str(actual) if unit == 1 else f'{actual / unit:.2f} МиБ'
+            errors.append(f'{label} — {value} (лимит {maximum})')
+
+    limit('ZIP', compressed_size, 256, mb)
+    limit('После распаковки', sum(e.file_size for e in files), 512, mb)
+    limit('Файлов', len(files), 4096)
+    limit('Слоёв', len(manifest['layers']), 128)
+    limit('Манифест', archive.getinfo('manifest.json').file_size, 4, mb)
+    pixels = 0
+    for layer in manifest['layers']:
+        model = layer.get('components', {}).get('model3d', {})
+        limit('Частей модели «' + layer['name'] + '»', len(model.get('parts', [])), 8192)
+    for entry in files:
+        path = entry.filename
+        maximum = 64 if path.endswith('.geojson') or path.startswith('basemap/') else 128
+        if path.startswith('visuals/') and path.endswith('.png'):
+            if '-' in path:
+                maximum = 2
+            else:
+                maximum = 32
+                with archive.open(entry) as source:
+                    header = source.read(24)
+                    pixels += int.from_bytes(header[16:20], 'big') * int.from_bytes(header[20:24], 'big')
+        limit(path, entry.file_size, maximum, mb)
+    limit('Пикселей текстур', pixels, 128 * mb)
+    if errors:
+        raise ValueError('Превышены ограничения сайта. ' + ' | '.join(errors)
+                         + '. Для ненужных компонентов выберите «Исключить» вместо «Скрыть».')
 
 
 def main():

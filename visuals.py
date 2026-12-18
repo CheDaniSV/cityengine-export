@@ -222,6 +222,23 @@ def render_tiles(archive, prefix, surfaces, west, north):
     return dict(tiles=prefix, minZoom=lowest, maxZoom=highest)
 
 
+# Each triangle has three vertices with five float32 values each.
+MODEL_FILE_LIMIT = (128 * 1024**2 // 60) * 60
+
+
+def write_model(archive, prefix, binary, origin, parts):
+    names = []
+    for offset in range(0, len(binary), MODEL_FILE_LIMIT):
+        # A dash after the layer digest is reserved for XYZ tile names.
+        path = prefix + (f"_{len(names)}" if names else "") + ".bin"
+        archive.writestr(path, memoryview(binary)[offset:offset + MODEL_FILE_LIMIT])
+        names.append(path)
+    model = dict(path=names[0], origin=origin, parts=parts)
+    if len(names) > 1:
+        model["continuations"] = names[1:]
+    return model
+
+
 class Visuals:
     def __init__(self, layer, crs):
         self.states = layer["components"]
@@ -307,7 +324,5 @@ class Visuals:
             result["render2d"] = render_tiles(archive, prefix, surfaces, west, north)
             result["render2d"]["coordinates"] = [self.to_geo.transform(*p) for p in corners]
         if self.wants("model3d"):
-            path = prefix + ".bin"
-            archive.writestr(path, binary)
-            result["model3d"] = dict(path=path, origin=[lon, lat], parts=parts)
+            result["model3d"] = write_model(archive, prefix, binary, [lon, lat], parts)
         return result
