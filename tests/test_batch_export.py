@@ -55,6 +55,28 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(Path(mapping['parent:a'][0]).name, 'first.obj')
         self.assertEqual(Path(mapping['parent:2'][0]).name, 'second.obj')
 
+    def test_components_by_name_and_id(self):
+        config = {'components': {'model3d': 'hidden'}, 'layerComponents': {
+            'Road': {'geometry': 'omit', 'render2d': 'on'}, 'oid': {'model3d': 'on'}}}
+        self.assertEqual(exporter.component_options(config, 'oid', 'Road'), {
+            'geometry': 'omit', 'render2d': 'on', 'model3d': 'on', 'shadows': 'omit'})
+        with self.assertRaises(ValueError):
+            exporter.component_options({'components': {'geometry': False}}, 'id', 'test')
+
+    def test_material_settings_for_visual_export(self):
+        self.write_log()
+        calls = []
+
+        class CE:
+            def export(self, objects, settings, interactive):
+                calls.append(settings.values)
+
+        items = [{'id': key} for key in ('parent:a', 'parent:2')]
+        exporter.export_batch(CE(), Settings, [1, 2], items, str(self.root), 'MODEL_GEOMETRY', materials=True)
+        self.assertTrue(calls[0]['setIncludeMaterials'])
+        self.assertTrue(calls[0]['setCollectTextures'])
+        self.assertEqual(calls[0]['setTextureCoordinates'], 'FIRST')
+
     def test_windows_code_page_preserves_the_next_shape_and_file(self):
         self.write_log()
         filename = 'geometry_Судоверфь.obj'

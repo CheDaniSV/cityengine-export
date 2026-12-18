@@ -1,5 +1,8 @@
 {
   "scope": "selection",
+  "showComponentDialog": true,
+  "components": {"geometry": "on", "shadows": "on", "render2d": "hidden", "model3d": "hidden"},
+  "layerComponents": {},
   "geometryMode": "auto",
   "sourceCrs": null,
   "osgeoRoot": null,

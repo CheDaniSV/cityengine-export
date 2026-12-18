@@ -267,6 +267,10 @@ def build(job, output):
                     raise ValueError('Duplicate layer ID: ' + identifier)
                 layer_ids.add(identifier)
                 features = []
+                visuals = None
+                if 'components' in layer:
+                    from visuals import Visuals
+                    visuals = Visuals(layer, crs)
                 feature_ids = set()
                 for item_number, item in enumerate(layer['objects']):
                     if item_number % 250 == 0:
@@ -288,6 +292,8 @@ def build(job, output):
                         geometry = read_shp(item['shp'], crs)
                     else:
                         raise ValueError('Model has no OBJ geometry: ' + item['id'])
+                    if visuals:
+                        visuals.add(item, geometry)
                     geometry = polygonal(geometry.simplify(tolerance, preserve_topology=True))
                     repairs = []
                     geometry = wgs84_geometry(geometry, converter, repairs)
@@ -296,13 +302,18 @@ def build(job, output):
                     properties = {'name': item['name'], 'layerId': identifier,
                                   'geometrySource': item['kind'], 'attributes': item.get('attributes', {})}
                     features.append({'type': 'Feature', 'id': item['id'], 'properties': properties,
-                                     'geometry': mapping(geometry)})
+                                     'geometry': mapping(geometry) if not visuals or visuals.wants('geometry') else None})
                     bounds.append(geometry.bounds)
                 if not features:
                     manifest['skippedLayers'].append({'id': identifier, 'name': layer['name'],
                                                        'reason': 'No non-zero area in top view'})
                     continue
                 digest = hashlib.sha256(identifier.encode('utf-8')).hexdigest()
+                components = visuals.write(archive, digest, converter, json_bytes) if visuals else None
+                if visuals and not components:
+                    raise ValueError('No requested components available for ' + layer['name'])
+                if visuals and visuals.wants('shadows') and 'shadows' not in components:
+                    print('WARNING: No shadow area for ' + layer['name'], flush=True)
                 path = 'layers/' + digest + '.geojson'
                 print('Writing GeoJSON to ZIP: %s (%d objects)' % (layer['name'], len(features)), flush=True)
                 archive.writestr(path, json_bytes({'type': 'FeatureCollection', 'features': features}))
@@ -310,6 +321,8 @@ def build(job, output):
                                            'order': order, 'visible': layer.get('visible', True),
                                            'color': '#' + digest[:6], 'opacity': 0.65,
                                            'featureCount': len(features)})
+                if components:
+                    manifest['layers'][-1]['components'] = components
                 total += len(features)
                 print('Built layer: %s (%d objects)' % (layer['name'], len(features)), flush=True)
             if not bounds:
@@ -334,6 +347,23 @@ def build(job, output):
                 'repairedObjects': repaired_objects, 'attributeWarnings': job.get('attributeWarnings', [])}))
         print('ZIP written. Checking archive integrity...', flush=True)
         with zipfile.ZipFile(temporary) as archive:
+            if any('components' in layer for layer in manifest['layers']):
+                sizes = [entry.file_size for entry in archive.infolist()]
+                pixels = 0
+                for entry in archive.infolist():
+                    if entry.filename.startswith('visuals/') and entry.filename.endswith('.png'):
+                        with archive.open(entry) as source:
+                            header = source.read(24)
+                            pixels += int.from_bytes(header[16:20], 'big') * int.from_bytes(header[20:24], 'big')
+                if pixels > 128*1024**2:
+                    raise ValueError('Too many image pixels for the website. Reduce textures or 2D layers.')
+                if (os.stat(temporary).st_size > 256*1024**2 or sum(sizes) > 512*1024**2
+                        or len(manifest['layers']) > 128 or archive.getinfo('manifest.json').file_size > 4*1024**2
+                        or any(e.file_size > 64*1024**2 for e in archive.infolist() if e.filename.endswith('.geojson'))
+                        or any(len(l.get('components', {}).get('model3d', {}).get('parts', [])) > 8192
+                               for l in manifest['layers'])
+                        or max(sizes) > 128*1024**2 or len(sizes) > 4096):
+                    raise ValueError('Package exceeds website limits. Reduce layers or omit heavy components.')
             if archive.testzip() is not None:
                 raise ValueError('ZIP integrity check failed')
         print('ZIP integrity OK. Saving final package...', flush=True)
@@ -358,9 +388,14 @@ def build(job, output):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--check', action='store_true')
+    parser.add_argument('--components')
     parser.add_argument('--job')
     parser.add_argument('--output')
     args = parser.parse_args()
+    if args.components:
+        from component_dialog import choose
+        choose(args.components)
+        return
     if args.check:
         # Exercise PROJ and GEOS instead of only checking imports.
         Transformer.from_crs(32653, 4326, always_xy=True).transform(500000, 5350000, errcheck=True)

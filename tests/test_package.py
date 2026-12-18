@@ -93,6 +93,34 @@ class PackageTests(unittest.TestCase):
             package.build(self.job, self.output)
         self.assertEqual(previous, self.output.read_bytes())
 
+    def test_component_subsets(self):
+        rectangle = Polygon(self.polygon.exterior)
+        write_shp(self.root / 'reference.shp', rectangle)
+        obj = self.root / 'geometry.obj'
+        write_obj(obj, rectangle)
+        self.job['calibration'] = {'shp': str(self.root / 'reference.shp'), 'obj': [str(obj)]}
+        layer = self.job['layers'][0]
+        layer['objects'][0].update(kind='model', obj=[str(obj)])
+        keys = ['geometry', 'shadows', 'render2d', 'model3d']
+        for key in keys:
+            with self.subTest(key=key):
+                layer['components'] = {k: 'hidden' if k == key else 'omit' for k in keys}
+                result = package.build(self.job, self.output)['layers'][0]
+                self.assertEqual(list(result['components']), [key])
+                component = result['components'][key]
+                self.assertFalse(component['visible'])
+                with zipfile.ZipFile(self.output) as archive:
+                    feature = json.loads(archive.read(result['path']))['features'][0]
+                    self.assertEqual(feature['geometry'] is not None, key == 'geometry')
+                    assets = [s for s in archive.namelist() if s.startswith('visuals/')]
+                    self.assertEqual(assets, [] if key == 'geometry' else [component['path']])
+                    if key == 'model3d':
+                        self.assertEqual(len(archive.read(component['path'])), 12 * 20)
+                    if key == 'render2d':
+                        self.assertTrue(archive.read(component['path']).startswith(b'\x89PNG'))
+                    if key == 'shadows':
+                        self.assertGreater(shape(json.loads(archive.read(component['path']))).area, 0)
+
     def test_model_projection_and_calibration(self):
         rectangle = Polygon(self.polygon.exterior)
         write_shp(self.root / 'reference.shp', rectangle)

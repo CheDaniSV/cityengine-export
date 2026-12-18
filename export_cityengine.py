@@ -501,8 +501,13 @@ def resolve_log_files(records, root, log_path):
     return paths
 
 
-def export_batch(ce, settings_class, objects, items, directory, geometry, allow_shape_fallback=False):
+def export_batch(ce, settings_class, objects, items, directory, geometry, allow_shape_fallback=False, materials=False):
     settings = obj_settings(settings_class, directory, geometry)
+    if materials:
+        settings.setIncludeMaterials(True)
+        settings.setCollectTextures(True)
+        settings.setTextureCoordinates('FIRST')
+        settings.setTexcoordPrecision(0.00000001)
     # Native exporter handles all objects in one operation, producing a file per
     # start shape. IDs come from geometry.log, not names or assumed sort order.
     settings.setFileGranularity('START_SHAPE')
@@ -525,7 +530,7 @@ def export_batch(ce, settings_class, objects, items, directory, geometry, allow_
         os.makedirs(retry_directory)
         print('WARNING: %d models produced no OBJ; exporting their start shapes in one batch.' % len(retry_pairs))
         skipped.extend(export_batch(ce, settings_class, [p[0] for p in retry_pairs],
-                                    [p[1] for p in retry_pairs], retry_directory, 'SHAPE_GEOMETRY'))
+                                    [p[1] for p in retry_pairs], retry_directory, 'SHAPE_GEOMETRY', materials=materials))
         for obj, item in retry_pairs:
             if 'obj' in item:
                 item['kind'] = 'shape'
@@ -575,6 +580,29 @@ def export_terrain_basemap(ce, settings_class, config, staging, crs):
             'maxSize': config.get('maxSize', 4096), 'attribution': config.get('attribution', '')}
 
 
+def shadow_height(ce, obj):
+    # Optional fallback for planar start shapes, independent of the card attributes.
+    for key in ('height', '/ce/rule/towerHeight', '/ce/rule/height', '/ce/rule/roofHeight'):
+        try:
+            value = float(ce.getAttribute(obj, key))
+            if value > 0 and not math.isinf(value):
+                return value
+        except Exception:
+            continue
+    return None
+
+
+def component_options(config, identifier, name):
+    states = dict(geometry='on', shadows='omit', render2d='omit', model3d='omit')
+    overrides = config.get('layerComponents', {})
+    for options in (config.get('components', {}), overrides.get(name, {}), overrides.get(identifier, {})):
+        for key, state in options.items():
+            if key not in states or state not in ('on', 'hidden', 'omit'):
+                raise ValueError('Invalid component setting: ' + key)
+            states[key] = state
+    return states
+
+
 def run():
     output_dir = os.path.join(ROOT, 'exports')
     output = os.path.join(output_dir, 'citymap-' + time.strftime('%Y-%m-%d') + '.zip')
@@ -617,13 +645,38 @@ def run():
         except OSError:
             if not os.path.isdir(output_dir):
                 raise
+    layers = list(ce.getObjectsFrom(ce.scene, ce.isLayer))
+    choices = []
+    for layer in layers:
+        identifier = object_id(ce, layer)
+        if selected_by_layer is not None:
+            if identifier not in selected_by_layer:
+                continue
+        elif not (ce.isStaticModelLayer(layer) or ce.isShapeLayer(layer) or ce.isGraphLayer(layer)):
+            continue
+        name = as_text(ce.getName(layer))
+        choices.append(dict(id=identifier, name=name, states=component_options(config, identifier, name)))
+    if choices and config.get('showComponentDialog'):
+        fd, path = tempfile.mkstemp(suffix='.json', dir=output_dir)
+        os.close(fd)
+        try:
+            with io.open(path, 'w', encoding='utf-8') as stream:
+                stream.write(json.dumps(choices, ensure_ascii=False))
+            worker(exe, env, ['--components', path])
+            with io.open(path, encoding='utf-8') as stream:
+                choices = json.load(stream)
+            if choices is None:
+                progress('Export cancelled. Previous ZIP is unchanged.')
+                return
+        finally:
+            os.unlink(path)
+    settings_by_id = dict((row['id'], row['states']) for row in choices)
     staging = tempfile.mkdtemp(prefix='citymap-', dir=output_dir)
     progress('Intermediate files (kept on failure): ' + staging)
     job['basemap'] = export_terrain_basemap(ce, OBJExportModelSettings, config.get('basemap'), staging, crs)
     calibration_object = None
     count = 0
     progress('Reading scene layer list...')
-    layers = ce.getObjectsFrom(ce.scene, ce.isLayer)
     progress('Scene contains %d layers' % len(layers))
     for layer_number, layer in enumerate(layers):
         progress(u'Layer {0}/{1}: {2}; reading objects...'.format(
@@ -634,9 +687,17 @@ def run():
         if not supported:
             job['skippedLayers'].append({'name': as_text(ce.getName(layer)), 'reason': 'Non-polygon layer'})
             continue
+        if layer_id not in settings_by_id:
+            continue
+        states = settings_by_id[layer_id]
+        if all(state == 'omit' for state in states.values()):
+            if selected_by_layer is not None:
+                count += len(selected_by_layer[layer_id])
+            job['skippedLayers'].append(dict(id=layer_id, name=as_text(ce.getName(layer)), reason='Excluded'))
+            continue
         objects = layer_objects(ce, layer, selected_by_layer, static_root_ids)
         entry = {'id': layer_id, 'name': as_text(ce.getName(layer)), 'visible': bool(ce.isVisible(layer)),
-                 'objects': []}
+                 'objects': [], 'components': states}
         batches = {'shape': ([], []), 'model': ([], []), 'static': ([], [])}
         seen = set()
         progress('Reading metadata: 0 / %d layer objects' % len(objects))
@@ -671,12 +732,17 @@ def run():
                 progress(u'Export layer {0}: {1} objects ({2})'.format(entry['name'], len(batch_objects), kind))
                 skipped = export_batch(ce, OBJExportModelSettings, batch_objects, batch_items, folder,
                                        'SHAPE_GEOMETRY' if kind == 'shape' else 'MODEL_GEOMETRY',
-                                       allow_shape_fallback=config['geometryMode'] == 'auto' and kind == 'model')
+                                       allow_shape_fallback=config['geometryMode'] == 'auto' and kind == 'model',
+                                       materials=states['render2d'] != 'omit' or states['model3d'] != 'omit')
                 for warning in skipped:
                     warning.update(layerId=layer_id, layerName=entry['name'])
                     print(u'WARNING: skipped object {0} ({1}): {2}'.format(
                         warning['name'], warning['id'], warning['code']))
                 job['skippedObjects'].extend(skipped)
+                if states['shadows'] != 'omit':
+                    for obj, item in zip(batch_objects, batch_items):
+                        if item['kind'] == 'shape' and not item['attributes'].get('height'):
+                            item['shadowHeight'] = shadow_height(ce, obj)
                 if calibration_object is None:
                     for obj, item in zip(batch_objects, batch_items):
                         if 'obj' in item and ce.isShape(obj):

@@ -1,18 +1,18 @@
 # Экспорт из ArcGIS CityEngine
 
-Экспортёр сохраняет контуры, атрибуты объектов и подложку сцены CityEngine в ZIP с GeoJSON для сайта KhabCityMap.
+Экспортёр сохраняет подложку, атрибуты, контуры, тени, 2D-рендеры и 3D-модели CityEngine в ZIP для сайта KhabCityMap.
 
 ## Что понадобится
 
 - Windows и ArcGIS CityEngine с поддержкой Python. Экспорт проверен на CityEngine 2025.0.
-- QGIS или OSGeo4W с библиотеками GDAL, Shapely, NumPy и pyproj. Сборка ZIP проверена с QGIS 4.4.0.
+- QGIS или OSGeo4W с GDAL, Shapely 2, NumPy, pyproj, Pillow и PyQt. Сборка ZIP проверена с QGIS 4.4.0.
 - Сцена CityEngine с географической привязкой в проекционной системе координат с единицами в метрах.
 
 ## Установка
 
 1. Скачайте ZIP репозитория и распакуйте его. Назовите распакованную папку cityengine-export.
 2. Откройте проект со сценой в CityEngine. В панели **Navigator** щёлкните правой кнопкой мыши по проекту и выберите **Show in File Manager**.
-3. Скопируйте всю папку cityengine-export в папку scripts проекта. Убедитесь, что в scripts/cityengine-export находятся export_cityengine.py, export_config.json, build_package.py и terrain_basemap.py.
+3. Скопируйте всю папку cityengine-export в папку scripts проекта, включая visuals.py и component_dialog.py.
 4. В CityEngine выберите **Scripts → Add Script…**. Откройте scripts/cityengine-export и выберите export_cityengine.py. В меню **Scripts** появится команда **export_cityengine**.
 
 Скрипт находит конфигурацию и сборщик в своей папке. Путь к экспортёру указывать вручную не нужно.
@@ -29,7 +29,7 @@
 ## Запуск
 
 1. Откройте сцену. В режиме "selection" выделите нужные объекты или слои.
-2. Выберите **Scripts → export_cityengine** и дождитесь сообщения READY в консоли.
+2. Выберите **Scripts → export_cityengine**. Для каждого слоя укажите, какие компоненты показать, скрыть или исключить из ZIP. Нажмите «Экспортировать» и дождитесь READY в консоли.
 3. Возьмите ZIP в папке scripts/cityengine-export/exports. Она создаётся при первом экспорте.
 
 Архив называется citymap-ГГГГ-ММ-ДД.zip. Дата берётся по местному времени при запуске. За день сохраняется последний успешно собранный ZIP, архивы предыдущих дней остаются в папке. Если сборка завершится ошибкой, промежуточные файлы и журналы останутся в папке citymap-… рядом с архивом.
