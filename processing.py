@@ -1,6 +1,9 @@
 """Bounded ordered workers and disposable, content-addressed build cache."""
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from multiprocessing import get_context
+from multiprocessing.shared_memory import SharedMemory
 from contextlib import contextmanager
 from hashlib import sha256
 import json
@@ -21,10 +24,16 @@ class Processing:
         self.output = Path(output)
         self.workers = max(1, min(8, int(job.get('workers') or min(4, os.cpu_count() or 1))))
         self.pool = ThreadPoolExecutor(self.workers)
+        self.processes = min(self.workers, max(1, int(job.get('processes') or 4)))
+        self.render_pool = None
+        self.shared = {}
+        self.rendered = 0
+        self.process_error = None
         self.lock = Lock()
         self.times = Counter()
         self.stats = Counter()
         self.native = job.get('cityEngineSeconds')
+        self.native_stages = job.get('cityEngineStages', {})
         self.db = None
         if job.get('cache', True):
             try:
@@ -66,6 +75,40 @@ class Processing:
         while pending:
             yield pending.popleft().result()
 
+    def render(self, draw, parts):
+        # Called on a cache miss only. Queue depth is bounded by the thread pool.
+        if self.processes == 1 or self.process_error:
+            return draw(parts)
+        try:
+            with self.lock:
+                if self.render_pool is None:
+                    self.render_pool = ProcessPoolExecutor(self.processes, mp_context=get_context('spawn'))
+                payload = []
+                for triangles, color, texture in parts:
+                    descriptor = None
+                    if texture is not None:
+                        if id(texture) not in self.shared:
+                            block = SharedMemory(create=True, size=texture.nbytes)
+                            self.shared[id(texture)] = block
+                            block.buf[:] = memoryview(texture).cast('B')
+                        descriptor = (self.shared[id(texture)].name, texture.shape)
+                    payload.append((triangles, color, descriptor))
+                future = self.render_pool.submit(draw, payload)
+            result = future.result()
+            with self.lock:
+                self.rendered += 1
+            return result
+        except (BrokenProcessPool, OSError) as exc:
+            self.process_error = str(exc)
+            print('Using local tile renderer:', exc, flush=True)
+            return draw(parts)
+
+    def release_textures(self):
+        for block in self.shared.values():
+            block.close()
+            block.unlink()
+        self.shared.clear()
+
     def cached(self, kind, digest, compute):
         if self.db is None:
             return compute()
@@ -103,6 +146,9 @@ class Processing:
 
     def close(self):
         self.pool.shutdown(cancel_futures=True)
+        if self.render_pool is not None:
+            self.render_pool.shutdown(cancel_futures=True)
+        self.release_textures()
         if self.db is not None:
             try:
                 self.trim()
@@ -113,7 +159,8 @@ class Processing:
                 self.db.close()
 
     def report(self):
-        profile = dict(workers=self.workers, cityEngineSeconds=self.native,
+        profile = dict(workers=self.workers, cityEngineSeconds=self.native, cityEngineStages=self.native_stages,
+                       processes=self.processes, tilesInProcesses=self.rendered, processError=self.process_error,
                        builderSeconds=round(perf_counter()-self.started, 3),
                        seconds={k: round(v, 3) for k, v in self.times.items()}, cache=self.stats)
         text = json.dumps(profile, indent=2)

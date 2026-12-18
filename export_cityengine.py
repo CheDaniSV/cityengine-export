@@ -297,11 +297,16 @@ def layer_objects(ce, layer, selected_by_layer=None, static_root_ids=None):
 
 
 def geometry_kind(ce, obj, mode, static_root=False):
+    return geometry_and_batch(ce, obj, mode, static_root)[0]
+
+
+def geometry_and_batch(ce, obj, mode, static_root):
     if static_root or ce.isStaticModel(obj):
         if mode == 'shapes':
             raise RuntimeError('Static models require auto/models mode, not shapes.')
-        return 'model'
-    return 'shape' if mode == 'shapes' or (mode == 'auto' and not ce.getRuleFile(obj)) else 'model'
+        return 'model', 'static'
+    kind = 'shape' if mode == 'shapes' or (mode == 'auto' and not ce.getRuleFile(obj)) else 'model'
+    return kind, kind
 
 
 def obj_settings(settings_class, directory, geometry):
@@ -559,7 +564,8 @@ def resolve_log_files(records, root, log_path):
     return paths
 
 
-def export_batch(ce, settings_class, objects, items, directory, geometry, allow_shape_fallback=False, materials=False):
+def export_batch(ce, settings_class, objects, items, directory, geometry, allow_shape_fallback=False,
+                 materials=False, timings=None):
     settings = obj_settings(settings_class, directory, geometry)
     if materials:
         settings.setIncludeMaterials(True)
@@ -573,11 +579,16 @@ def export_batch(ce, settings_class, objects, items, directory, geometry, allow_
              'the next message appears when CityEngine returns.' % (len(objects), geometry))
     started = time.time()
     ce.export(objects, settings, False)
-    progress('CityEngine native export returned after %.1f s; checking files' % (time.time() - started))
+    returned = time.time()
+    progress('CityEngine native export returned after %.1f s; checking files' % (returned - started))
     skipped = []
     retry_shapes = [] if allow_shape_fallback and geometry == 'MODEL_GEOMETRY' else None
     mapping = batch_file_map(os.path.join(directory, 'geometry.log'),
                              [item['id'] for item in items], skipped, retry_shapes)
+    if timings is not None:
+        timings.append(dict(batch=as_text(os.path.basename(directory)), geometry=geometry,
+                            count=len(objects), nativeSeconds=round(returned - started, 3),
+                            mappingSeconds=round(time.time() - returned, 3)))
     for item in items:
         if item['id'] in mapping:
             item['obj'] = mapping[item['id']]
@@ -588,7 +599,8 @@ def export_batch(ce, settings_class, objects, items, directory, geometry, allow_
         os.makedirs(retry_directory)
         print('WARNING: %d models produced no OBJ; exporting their start shapes in one batch.' % len(retry_pairs))
         skipped.extend(export_batch(ce, settings_class, [p[0] for p in retry_pairs],
-                                    [p[1] for p in retry_pairs], retry_directory, 'SHAPE_GEOMETRY', materials=materials))
+                                    [p[1] for p in retry_pairs], retry_directory, 'SHAPE_GEOMETRY',
+                                    materials=materials, timings=timings))
         for obj, item in retry_pairs:
             if 'obj' in item:
                 item['kind'] = 'shape'
@@ -703,10 +715,13 @@ def run_export(status):
     selection = ce.selection()
     if config['scope'] == 'selection' and not selection:
         raise RuntimeError('Select objects or layers, or set scope to scene in export_config.json.')
+    selection_started = time.time()
     selected_by_id = {}
     static_root_ids = set()
     wanted = selected_objects(ce, selection, selected_by_id, static_root_ids) if config['scope'] == 'selection' else None
     selected_by_layer = objects_by_layer(ce, selected_by_id.values()) if wanted is not None else None
+    stages = dict(selectionSeconds=round(time.time() - selection_started, 3),
+                  batches=[], metadataSeconds=0., shadowHeightSeconds=0.)
     job = {'scene': as_text(scene), 'sourceCrs': as_text(crs), 'layers': [], 'skippedLayers': [], 'skippedObjects': [],
            'attributeWarnings': [],
            'geometryMode': config['geometryMode'], 'scope': config['scope'],
@@ -748,11 +763,14 @@ def run_export(status):
     settings_by_id = dict((row['id'], row['states']) for row in choices)
     export_started = time.time()
     job['workers'] = config.get('workers', 0)
+    job['processes'] = config.get('processes', 0)
+    job['cityEngineStages'] = stages
     job['cache'] = config.get('cache', True)
     staging = tempfile.mkdtemp(prefix='citymap-', dir=output_dir)
     progress('Intermediate files (kept on failure): ' + staging)
     status.send(u'Подготовка подложки')
     job['basemap'] = export_terrain_basemap(ce, OBJExportModelSettings, config.get('basemap'), staging, crs)
+    stages['terrainSeconds'] = round(time.time() - export_started, 3)
     calibration_object = None
     count = 0
     progress('Reading scene layer list...')
@@ -775,6 +793,7 @@ def run_export(status):
             job['skippedLayers'].append(dict(id=layer_id, name=as_text(ce.getName(layer)), reason='Excluded'))
             continue
         status.send(u'Экспорт слоя «{0}»'.format(as_text(ce.getName(layer))))
+        metadata_started = time.time()
         objects = layer_objects(ce, layer, selected_by_layer, static_root_ids)
         entry = {'id': layer_id, 'name': as_text(ce.getName(layer)), 'visible': bool(ce.isVisible(layer)),
                  'objects': [], 'components': states}
@@ -794,13 +813,14 @@ def run_export(status):
             seen.add(oid)
             count += 1
             mode = config['geometryMode']
+            kind, batch_kind = geometry_and_batch(ce, obj, mode, oid in static_root_ids)
             item = {'id': oid, 'name': as_text(ce.getName(obj)), 'attributes': {},
-                    'kind': geometry_kind(ce, obj, mode, oid in static_root_ids)}
+                    'kind': kind}
             collect_attributes(ce, obj, config.get('attributes', []), item, layer_id, job['attributeWarnings'])
-            batch_kind = 'static' if oid in static_root_ids or ce.isStaticModel(obj) else item['kind']
             batches[batch_kind][0].append(obj)
             batches[batch_kind][1].append(item)
             entry['objects'].append(item)
+        stages['metadataSeconds'] += round(time.time() - metadata_started, 3)
         progress('Layer metadata ready: %d objects selected for export' % len(entry['objects']))
         if entry['objects']:
             for kind in ('shape', 'model', 'static'):
@@ -813,16 +833,19 @@ def run_export(status):
                 skipped = export_batch(ce, OBJExportModelSettings, batch_objects, batch_items, folder,
                                        'SHAPE_GEOMETRY' if kind == 'shape' else 'MODEL_GEOMETRY',
                                        allow_shape_fallback=config['geometryMode'] == 'auto' and kind == 'model',
-                                       materials=states['render2d'] != 'omit' or states['model3d'] != 'omit')
+                                       materials=states['render2d'] != 'omit' or states['model3d'] != 'omit',
+                                       timings=stages['batches'])
                 for warning in skipped:
                     warning.update(layerId=layer_id, layerName=entry['name'])
                     print(u'WARNING: skipped object {0} ({1}): {2}'.format(
                         warning['name'], warning['id'], warning['code']))
                 job['skippedObjects'].extend(skipped)
                 if states['shadows'] != 'omit':
+                    height_started = time.time()
                     for obj, item in zip(batch_objects, batch_items):
                         if item['kind'] == 'shape' and not item['attributes'].get('height'):
                             item['shadowHeight'] = shadow_height(ce, obj)
+                    stages['shadowHeightSeconds'] += round(time.time() - height_started, 3)
                 if calibration_object is None:
                     for obj, item in zip(batch_objects, batch_items):
                         if 'obj' in item and ce.isShape(obj):
@@ -839,6 +862,7 @@ def run_export(status):
                            (count, len(wanted)))
     if not job['layers']:
         raise RuntimeError('No exportable polygons remain. Previous ZIP is unchanged.')
+    calibration_started = time.time()
     if any('obj' in item for layer in job['layers'] for item in layer['objects']):
         # Compare native georeferenced SHP with zero-offset OBJ of the SAME start shape.
         # Never guess offsets or flip axes silently for an arbitrary scene.
@@ -859,6 +883,7 @@ def run_export(status):
         progress('Reference exports ready')
         job['calibration'] = {'shp': shp, 'obj': paths}
     job_path = os.path.join(staging, 'job.json')
+    stages['calibrationSeconds'] = round(time.time() - calibration_started, 3)
     job['cityEngineSeconds'] = round(time.time() - export_started, 3)
     progress('Writing job metadata...')
     with io.open(job_path, 'w', encoding='utf-8') as f:

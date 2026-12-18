@@ -7,8 +7,9 @@ import math
 import numpy as np
 from PIL import Image, ImageChops
 from pyproj import Transformer
-from shapely import polygons, union_all, transform, get_parts, from_wkb
+from shapely import polygons, union_all, transform, get_parts, from_wkb, STRtree, box
 from shapely.affinity import translate
+from shapely.errors import GEOSException
 from shapely.geometry import Polygon, mapping
 
 SUN = math.sqrt(.5) / math.tan(math.radians(47))
@@ -81,6 +82,90 @@ def png(image):
     stream = BytesIO()
     image.save(stream, format="PNG")
     return stream.getvalue()
+
+
+def merge_shadows(shadows, outlines, processing):
+    """Cache the unsimplified visible shadow in fixed, metre-aligned cells."""
+    def whole():
+        return union_all(shadows, grid_size=.02).difference(union_all(outlines))
+
+    def polygons_only(geometry):
+        if geometry.geom_type == "Polygon":
+            if not geometry.is_empty:
+                yield geometry
+        elif hasattr(geometry, "geoms"):
+            for part in geometry.geoms:
+                yield from polygons_only(part)
+
+    def spatial():
+        size = 512
+        margin = .1  # Include neighbours that can snap across the 2 cm grid.
+        cells = set()
+        references = 0
+        for geometry in shadows:
+            if geometry.is_empty:
+                continue
+            a, b, c, d = geometry.bounds
+            x0, y0 = math.floor((a-margin)/size), math.floor((b-margin)/size)
+            x1, y1 = math.floor((c+margin)/size), math.floor((d+margin)/size)
+            count = (x1-x0+1)*(y1-y0+1)
+            references += count
+            if count > 256 or references > 16*len(shadows):
+                return whole()
+            cells.update((x, y) for x in range(x0, x1+1) for y in range(y0, y1+1))
+            if len(cells) > 8192:
+                return whole()
+        trees = STRtree(shadows), STRtree(outlines)
+
+        def cell(coords):
+            x, y = (v*size for v in coords)
+            bounds = box(x, y, x+size, y+size)
+            query = box(x-margin, y-margin, x+size+margin, y+size+margin)
+            key = sha256(bounds.wkb)
+            groups = []
+            for tree, hashes in zip(trees, fingerprints):
+                indices = sorted(tree.query(query), key=hashes.__getitem__)
+                key.update(len(indices).to_bytes(8, 'little'))
+                for i in indices:
+                    key.update(hashes[i])
+                groups.append(tree.geometries.take(indices))
+
+            def compute():
+                visible = union_all(groups[0], grid_size=.02).difference(union_all(groups[1]))
+                return visible.intersection(bounds).wkb
+
+            return from_wkb(processing.cached("shadowCell", key.digest(), compute))
+
+        # Dissolve artificial borders before simplifying so adjacent cells cannot
+        # independently simplify the same edge and leave a visible seam.
+        import shapely
+        pieces = [p for g in processing.ordered(cell, sorted(cells)) for p in polygons_only(g)]
+        if hasattr(shapely, "disjoint_subset_union_all") and shapely.geos_version >= (3, 12):
+            return shapely.disjoint_subset_union_all(pieces)
+        return union_all(pieces)
+
+    fingerprints = [[sha256(g.wkb).digest() for g in group] for group in (shadows, outlines)]
+    key = sha256()
+    for hashes in fingerprints:
+        for digest in sorted(hashes):
+            key.update(digest)
+
+    def merge():
+        if len(shadows) < 64:
+            return whole().simplify(.12).wkb
+        try:
+            simplified = spatial().simplify(.12)
+        except GEOSException as error:
+            print("Spatial shadow merge failed, retrying whole layer:", error, flush=True)
+            simplified = whole().simplify(.12)
+        if not simplified.is_valid:
+            from shapely import make_valid
+            simplified = union_all(list(polygons_only(make_valid(simplified))))
+            if not simplified.is_valid:
+                raise ValueError("Invalid shadow geometry after merging")
+        return simplified.wkb
+
+    return from_wkb(processing.cached("spatialShadows", key.digest(), merge))
 
 
 def paint(canvas, depth, triangles, color, texture):
@@ -157,6 +242,24 @@ def tile_index(surfaces, west, north, limit):
     raise ValueError("Layer outside the tile grid")
 
 
+def draw_tile(parts):
+    from multiprocessing.shared_memory import SharedMemory
+    depth = np.full((2*TILE, 2*TILE), -np.inf)
+    canvas = np.zeros((*depth.shape, 4), dtype=np.uint8)
+    for local, color, texture in parts:
+        if isinstance(texture, tuple):
+            name, shape = texture
+            block = SharedMemory(name=name)
+            try:
+                paint(canvas, depth, local, color, np.ndarray(shape, np.uint8, buffer=block.buf))
+            finally:
+                block.close()
+        else:
+            paint(canvas, depth, local, color, texture)
+    image = Image.fromarray(canvas).resize((TILE, TILE), Image.Resampling.BOX)
+    return tile_png(image) if image.getbbox() else b""
+
+
 def render_tiles(archive, prefix, surfaces, west, north, processing):
     # Each active worker owns one depth buffer; the ZIP has a single writer.
     remaining = 4096 - len(archive.namelist())
@@ -181,15 +284,6 @@ def render_tiles(archive, prefix, surfaces, west, north, processing):
             key.update(texture)
             textures.append(key.digest())
 
-    def draw(parts):
-        # Two samples per axis, then average premultiplied RGBA to antialias thin markings.
-        depth = np.full((2*TILE, 2*TILE), -np.inf)
-        canvas = np.zeros((*depth.shape, 4), dtype=np.uint8)
-        for local, color, texture in parts:
-            paint(canvas, depth, local, color, texture)
-        image = Image.fromarray(canvas).resize((TILE, TILE), Image.Resampling.BOX)
-        return tile_png(image) if image.getbbox() else b""
-
     def render(bucket):
         (x, y), groups = bucket
         parts = []
@@ -204,12 +298,17 @@ def render_tiles(archive, prefix, surfaces, west, north, processing):
             key.update(bytes(color))
             key.update(textures[group])
             parts.append((local, color, texture))
-        return x, y, processing.cached("tile", key.digest(), lambda: draw(parts))
+        def draw():
+            if len(buckets) < 32:
+                return draw_tile(parts)
+            return processing.render(draw_tile, parts)
+        return x, y, processing.cached("tile", key.digest(), draw)
 
     for n, (x, y, raw) in enumerate(processing.ordered(render, buckets.items())):
         if n % 50 == 0:
             print(f"2D tiles: {n} / {len(buckets)} (z{zoom})", flush=True)
         store(x, y, raw)
+    processing.release_textures()
     if not paths:
         raise ValueError("Empty 2D render: " + prefix)
     # Read previously compressed tiles back one at a time instead of retaining a full mosaic.
@@ -297,16 +396,7 @@ class Visuals:
             result["geometry"] = {}
         if self.shadows:
             with self.processing.measure("mergeShadows"):
-                key = sha256()
-                for shadow, outline in zip(self.shadows, self.outlines):
-                    key.update(shadow.wkb)
-                    key.update(outline.wkb)
-
-                def merge():
-                    projected = union_all(self.shadows, grid_size=.02)
-                    return projected.difference(union_all(self.outlines)).simplify(.12).wkb
-
-                shadow = from_wkb(self.processing.cached("mergedShadows", key.digest(), merge))
+                shadow = merge_shadows(self.shadows, self.outlines, self.processing)
             if shadow.geom_type == "GeometryCollection":
                 shadow = union_all([g for g in get_parts(shadow) if g.area > 0])
             if shadow.area > 0:

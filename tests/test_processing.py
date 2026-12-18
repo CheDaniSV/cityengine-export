@@ -1,0 +1,80 @@
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import build_package  # QGIS DLL search path on Windows
+from processing import Processing
+from visuals import draw_tile, merge_shadows
+import numpy as np
+from shapely import box, union_all
+
+
+class ProcessingTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.output = Path(root.name) / 'test.zip'
+
+    def test_cells_match_whole_across_edges_and_invalidate_locally(self):
+        shadows = [box(500+i*40, 508, 530+i*40, 530) for i in range(70)]
+        outlines = [box(510+i*40, 510, 518+i*40, 521) for i in range(70)]
+
+        def check():
+            p = Processing({}, self.output)
+            try:
+                result = merge_shadows(shadows, outlines, p)
+                expected = union_all(shadows, grid_size=.02).difference(union_all(outlines))
+                self.assertTrue(result.is_valid)
+                self.assertTrue(result.equals(expected))
+                return p.stats
+            finally:
+                p.close()
+
+        self.assertGreater(check()['shadowCellMisses'], 4)
+        shadows.reverse()
+        self.assertEqual(check()['spatialShadowsHits'], 1)
+        outlines[0] = box(509, 507, 519, 520)
+        stats = check()
+        self.assertGreater(stats['shadowCellHits'], 0)
+        self.assertEqual(stats['shadowCellMisses'], 4)
+        self.assertEqual(check()['spatialShadowsHits'], 1)
+
+    def test_tile_processes_share_texture_and_keep_order(self):
+        p = Processing(dict(workers=2, processes=2), self.output)
+        try:
+            texture = np.full((16, 16, 4), 255, np.uint8)
+            triangle = np.array([[[0., 0, 0, 0, 0], [130., 0, 0, 1, 0], [0., 130., 0, 0, 1]]])
+            parts = [[(triangle, (i, 10, 0, 255), texture)] for i in range(0, 240, 60)]
+            actual = list(p.ordered(lambda batch: p.render(draw_tile, batch), parts))
+            self.assertEqual(p.rendered, len(parts), p.process_error)
+            self.assertEqual(actual, [draw_tile(batch) for batch in parts])
+            self.assertEqual(len(p.shared), 1)
+            p.release_textures()
+            self.assertFalse(p.shared)
+        finally:
+            p.close()
+
+    def test_empty_shadows_and_overlay_fallback(self):
+        from shapely import Polygon
+        from shapely.errors import GEOSException
+        p = Processing({}, self.output)
+        try:
+            outlines = [box(i, 1, i+1, 2) for i in range(64)]
+            self.assertTrue(merge_shadows([Polygon()]*64, outlines, p).is_empty)
+            with patch('visuals.STRtree', side_effect=GEOSException('test')):
+                shadows = [box(i, 0, i+1, 2) for i in range(64)]
+                self.assertTrue(merge_shadows(shadows, outlines, p).equals(box(0, 0, 64, 1)))
+        finally:
+            p.close()
+
+    def test_unavailable_processes_fall_back_to_local_render(self):
+        p = Processing(dict(workers=2), self.output)
+        try:
+            with patch('processing.ProcessPoolExecutor', side_effect=OSError('unavailable')):
+                self.assertEqual(p.render(draw_tile, []), b'')
+            self.assertEqual(p.process_error, 'unavailable')
+        finally:
+            p.close()

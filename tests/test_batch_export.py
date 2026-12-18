@@ -21,6 +21,15 @@ class Settings:
 
 
 class BatchTests(unittest.TestCase):
+    def test_collect_geometry_and_batch_with_one_static_check(self):
+        from unittest.mock import Mock
+        ce = Mock()
+        ce.isStaticModel.return_value = False
+        ce.getRuleFile.return_value = 'custom.cga'
+        self.assertEqual(exporter.geometry_and_batch(ce, 1, 'auto', False), ('model', 'model'))
+        self.assertEqual(exporter.geometry_and_batch(ce, 2, 'auto', True), ('model', 'static'))
+        ce.isStaticModel.assert_called_once_with(1)
+
     def test_worker_failure_includes_reason_and_log(self):
         import io
         with patch.object(exporter.subprocess, 'Popen') as start:
@@ -319,8 +328,13 @@ class BatchTests(unittest.TestCase):
         ce = CE()
         items = [{'id': oid, 'name': 'Object', 'kind': 'model'}
                  for oid in ['good', 'lane:a', 'lane:b', 'fence', 'cableway']]
+        timings = []
         skipped = exporter.export_batch(ce, Settings, [i['id'] for i in items], items,
-                                        str(self.root), 'MODEL_GEOMETRY', allow_shape_fallback=True)
+                                        str(self.root), 'MODEL_GEOMETRY', allow_shape_fallback=True,
+                                        timings=timings)
+        self.assertEqual([v['count'] for v in timings], [5, 4])
+        self.assertEqual(timings[1]['batch'], 'shape_fallback')
+        self.assertTrue(all(v['nativeSeconds'] >= 0 and v['mappingSeconds'] >= 0 for v in timings))
         self.assertEqual(ce.calls, [(['good', 'lane:a', 'lane:b', 'fence', 'cableway'], 'MODEL_GEOMETRY'),
                                     (['lane:a', 'lane:b', 'fence', 'cableway'], 'SHAPE_GEOMETRY')])
         self.assertEqual(skipped, [])
