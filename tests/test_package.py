@@ -113,11 +113,15 @@ class PackageTests(unittest.TestCase):
                     feature = json.loads(archive.read(result['path']))['features'][0]
                     self.assertEqual(feature['geometry'] is not None, key == 'geometry')
                     assets = [s for s in archive.namelist() if s.startswith('visuals/')]
-                    self.assertEqual(assets, [] if key == 'geometry' else [component['path']])
+                    if key != 'render2d':
+                        self.assertEqual(assets, [] if key == 'geometry' else [component['path']])
                     if key == 'model3d':
                         self.assertEqual(len(archive.read(component['path'])), 12 * 20)
                     if key == 'render2d':
-                        self.assertTrue(archive.read(component['path']).startswith(b'\x89PNG'))
+                        self.assertEqual(component['maxZoom'], 21)
+                        self.assertGreater(len(assets), 1)
+                        self.assertTrue(all(path.startswith(component['tiles'] + '-') for path in assets))
+                        self.assertTrue(all(archive.read(path).startswith(b'\x89PNG') for path in assets))
                     if key == 'shadows':
                         self.assertGreater(shape(json.loads(archive.read(component['path']))).area, 0)
 

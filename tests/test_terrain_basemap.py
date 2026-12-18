@@ -65,7 +65,7 @@ class TerrainBasemapTests(unittest.TestCase):
         np.testing.assert_allclose(corners[0], expected, atol=0.00002)
         self.assertGreater(corners[0][1], corners[3][1])
         self.assertLess(corners[0][0], corners[1][0])
-        self.assertTrue((self.root / 'basemap-3857.tif').is_file())
+        self.assertFalse((self.root / 'basemap-3857.tif').exists())
         self.assertTrue((self.root / 'basemap.wld').is_file())
 
     def test_package_preparation_accepts_terrain_job(self):
@@ -89,6 +89,12 @@ class TerrainBasemapTests(unittest.TestCase):
             stored = json.loads(archive.read('manifest.json'))
             self.assertEqual(stored['basemap'], manifest['basemap'])
             self.assertEqual(archive.read(stored['basemap']['path']), (self.root / 'basemap.png').read_bytes())
+            self.assertNotIn('geotiff', stored['basemap'])
+            self.assertNotIn('basemap/terrain.tif', archive.namelist())
+        self.config['includeGeoTiff'] = True
+        build(job, output)
+        with zipfile.ZipFile(output) as archive:
+            stored = json.loads(archive.read('manifest.json'))
             self.assertEqual(stored['basemap']['geotiff'], 'basemap/terrain.tif')
             self.assertEqual(archive.read('basemap/terrain.tif'), (self.root / 'basemap-3857.tif').read_bytes())
         self.assertEqual(manifest['featureCount'], 1)

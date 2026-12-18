@@ -203,6 +203,8 @@ def worker(exe, env, args, status=None):
         if status:
             if text.startswith('Processing '):
                 status.send(u'Обработка слоя «' + text[11:].rsplit(': ', 1)[0] + u'»')
+            elif text.startswith('2D tiles: '):
+                status.send(u'2D-рендер · тайлы ' + text[10:])
             elif text.startswith('ZIP written.'):
                 status.send(u'Проверка целостности ZIP')
             elif text.startswith('ZIP integrity OK.'):
@@ -614,6 +616,7 @@ def export_terrain_basemap(ce, settings_class, config, staging, crs):
         raise RuntimeError('Terrain basemap requires one OBJ; got %d. Files: %s' % (len(paths), directory))
     progress('Terrain texture exported; GDAL will prepare it during ZIP build')
     return {'terrainObj': paths[0], 'sourceCrs': as_text(crs), 'layerName': name,
+            'includeGeoTiff': config.get('includeGeoTiff', False),
             'maxSize': config.get('maxSize', 4096), 'attribution': config.get('attribution', '')}
 
 

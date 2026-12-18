@@ -351,7 +351,8 @@ def build(job, output):
                 sizes = [entry.file_size for entry in archive.infolist()]
                 pixels = 0
                 for entry in archive.infolist():
-                    if entry.filename.startswith('visuals/') and entry.filename.endswith('.png'):
+                    # The site loads 512px XYZ tiles on demand. Only count resident model textures.
+                    if entry.filename.startswith('visuals/') and entry.filename.endswith('.png') and '-' not in entry.filename:
                         with archive.open(entry) as source:
                             header = source.read(24)
                             pixels += int.from_bytes(header[16:20], 'big') * int.from_bytes(header[20:24], 'big')

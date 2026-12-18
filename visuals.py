@@ -6,7 +6,7 @@ from pathlib import Path
 import math
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageChops
 from pyproj import Transformer
 from shapely import polygons, union_all, transform, get_parts
 from shapely.affinity import translate
@@ -107,8 +107,10 @@ def paint(canvas, depth, triangles, color, texture):
         det = u[0]*v[1] - v[0]*u[1]
         if abs(det) < 1e-8:
             continue
-        x0, y0 = np.floor(np.minimum(np.minimum(a, b), c)[:2]).astype(int)
-        x1, y1 = np.ceil(np.maximum(np.maximum(a, b), c)[:2]).astype(int)
+        x0, y0 = np.maximum(0, np.floor(np.minimum(np.minimum(a, b), c)[:2]).astype(int))
+        x1, y1 = np.minimum(depth.shape[::-1], np.ceil(np.maximum(np.maximum(a, b), c)[:2]).astype(int))
+        if x1 <= x0 or y1 <= y0:
+            continue
         for start in range(y0, y1, 64):
             dy, dx = np.ogrid[start:min(start+64, y1), x0:x1]
             dx, dy = dx + .5 - a[0], dy + .5 - a[1]
@@ -127,6 +129,97 @@ def paint(canvas, depth, triangles, color, texture):
             mask = (hit[:, 0] >= depth[iy, ix]) & (rgba[:, 3] > 0)
             depth[iy[mask], ix[mask]] = hit[mask, 0]
             canvas[iy[mask], ix[mask]] = rgba[mask]
+
+
+TILE = 512
+WORLD = 40075016.68557849
+
+
+def tile_png(image):
+    """Keep full RGBA whenever indexed colour would damage edges or fine tonal gradients."""
+    raw = png(image)
+    if len(raw) < 8192:
+        return raw
+    indexed = image.quantize(256, method=Image.Quantize.FASTOCTREE)
+    error = ImageChops.difference(image, indexed.convert("RGBA"))
+    limits = [high for low, high in error.getextrema()]
+    if limits[3] > 2 or max(limits[:3]) > 24 or np.asarray(error).mean() > 2.5:
+        return raw
+    return min(raw, png(indexed), key=len)
+
+
+def tile_index(surfaces, west, north, limit):
+    """Bucket triangles, not whole layers. Avoid allocating pixels for empty city blocks."""
+    origin = np.array([WORLD / 2 + west, WORLD / 2 - north])
+    bounds = [(tri[:, :, :2].min(1), tri[:, :, :2].max(1)) for tri, _, _ in surfaces]
+    for zoom in range(21, -1, -1):
+        size = WORLD / (1 << zoom)
+        buckets = defaultdict(lambda: defaultdict(list))
+        for group, (lo, hi) in enumerate(bounds):
+            low = np.floor((lo + origin) / size).astype(int)
+            high = np.floor((hi + origin) / size).astype(int)
+            for i, ((x0, y0), (x1, y1)) in enumerate(zip(low, high)):
+                if (x1-x0+1)*(y1-y0+1) > limit:
+                    break
+                for y in range(y0, y1+1):
+                    for x in range(x0, x1+1):
+                        buckets[x, y][group].append(i)
+                if len(buckets) > limit:
+                    break
+            else:
+                continue
+            break
+        else:
+            return zoom, size, origin, buckets
+    raise ValueError("Layer outside the tile grid")
+
+
+def render_tiles(archive, prefix, surfaces, west, north):
+    # Only one full-resolution depth buffer is needed, even for a very long road.
+    remaining = 4096 - len(archive.namelist())
+    zoom, size, origin, buckets = tile_index(surfaces, west, north, min(900, max(4, remaining // 3)))
+    highest = zoom
+    lowest = min(12, highest)
+    paths = {}
+
+    def store(x, y, image):
+        if image.getbbox() is None:
+            return
+        path = f"{prefix}-{zoom}-{x}-{y}.png"
+        archive.writestr(path, tile_png(image), compress_type=0)
+        paths[zoom, x, y] = path
+
+    for n, ((x, y), groups) in enumerate(buckets.items()):
+        if n % 50 == 0:
+            print(f"2D tiles: {n} / {len(buckets)} (z{zoom})", flush=True)
+        # Two samples per axis, then average premultiplied RGBA to antialias thin markings.
+        depth = np.full((2*TILE, 2*TILE), -np.inf)
+        canvas = np.zeros((*depth.shape, 4), dtype=np.uint8)
+        for group, indices in groups.items():
+            triangles, color, texture = surfaces[group]
+            local = triangles[indices]
+            local[:, :, :2] += origin - np.array([x, y]) * size
+            local[:, :, :2] *= 2*TILE / size
+            paint(canvas, depth, local, color, texture)
+        store(x, y, Image.fromarray(canvas).resize((TILE, TILE), Image.Resampling.BOX))
+    if not paths:
+        raise ValueError("Empty 2D render: " + prefix)
+    # Read previously compressed tiles back one at a time instead of retaining a full mosaic.
+    while zoom > lowest:
+        parents = {(x//2, y//2) for z, x, y in paths if z == zoom}
+        zoom -= 1
+        for x, y in sorted(parents):
+            parent = Image.new("RGBA", (TILE, TILE))
+            for i in range(2):
+                for j in range(2):
+                    child = paths.get((zoom+1, 2*x+i, 2*y+j))
+                    if child:
+                        with Image.open(BytesIO(archive.read(child))) as image:
+                            half = TILE//2
+                            rgba = image.convert("RGBA")
+                            parent.paste(rgba.resize((half, half), Image.Resampling.BOX), (i*half, j*half))
+            store(x, y, parent)
+    return dict(tiles=prefix, minZoom=lowest, maxZoom=highest)
 
 
 class Visuals:
@@ -185,11 +278,7 @@ class Visuals:
         east, north = np.max([data[:, :2].max(0) for _, data in groups], axis=0)
         lon, lat = self.to_geo.transform(west, north)
         scale = 1 / math.cos(math.radians(lat))
-        pixel = max(.08*scale, (east-west)/2048, (north-south)/2048)
-        width, height = math.ceil((east-west)/pixel)+2, math.ceil((north-south)/pixel)+2
-        if self.wants("render2d"):
-            image = np.zeros((height, width, 4), dtype=np.uint8)
-            depth = np.full((height, width), -np.inf)
+        surfaces = []
         result, parts, binary = {}, [], bytearray()
         for (color, file), data in groups:
             texture = None
@@ -212,16 +301,11 @@ class Visuals:
                 local[:, 2] = (local[:, 2] - base)*scale
                 binary.extend(local.astype("<f4").tobytes())
             if self.wants("render2d"):
-                data[:, :2] = data[:, :2]/pixel + 1
-                paint(image, depth, data.reshape(-1, 3, 5), color,
-                      np.asarray(texture) if texture else None)
+                surfaces.append((data.reshape(-1, 3, 5), color, np.asarray(texture) if texture else None))
         if self.wants("render2d"):
-            x, y = west - pixel, north + pixel
-            right, bottom = x + width*pixel, y - height*pixel
-            corners = [(x, y), (right, y), (right, bottom), (x, bottom)]
-            path = prefix + "-top.png"
-            archive.writestr(path, png(Image.fromarray(image)))
-            result["render2d"] = dict(path=path, coordinates=[self.to_geo.transform(*p) for p in corners])
+            corners = [(west, north), (east, north), (east, south), (west, south)]
+            result["render2d"] = render_tiles(archive, prefix, surfaces, west, north)
+            result["render2d"]["coordinates"] = [self.to_geo.transform(*p) for p in corners]
         if self.wants("model3d"):
             path = prefix + ".bin"
             archive.writestr(path, binary)

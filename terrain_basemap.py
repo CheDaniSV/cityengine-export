@@ -117,9 +117,10 @@ def prepare_terrain_image(config):
     png = obj.parent / 'basemap.png'
     print('Reprojecting terrain basemap to EPSG:3857: %d x %d pixels; UV residual %.6f m' %
           (out_width, out_height, residual), flush=True)
-    warped = gdal.Warp(str(tif), vrt, format='GTiff', dstSRS='EPSG:3857',
+    keep_tif = config.get('includeGeoTiff', False)
+    warped = gdal.Warp(str(tif) if keep_tif else '', vrt, format='GTiff' if keep_tif else 'MEM', dstSRS='EPSG:3857',
                        width=out_width, height=out_height, resampleAlg='bilinear', dstAlpha=True,
-                       creationOptions=['COMPRESS=DEFLATE', 'TILED=YES'])
+                       creationOptions=['COMPRESS=DEFLATE', 'TILED=YES'] if keep_tif else [])
     if warped is None:
         raise ValueError('GDAL failed to reproject terrain basemap')
     result = gdal.Translate(str(png), warped, format='PNG', creationOptions=['WORLDFILE=YES'])
@@ -137,5 +138,7 @@ def prepare_terrain_image(config):
         corners.append([lon, lat])
     warped, vrt, image = None, None, None
     print('Terrain basemap ready: ' + str(png), flush=True)
-    return {'file': str(png), 'geotiffFile': str(tif), 'coordinates': corners,
-            'attribution': config.get('attribution', '')}
+    result = {'file': str(png), 'coordinates': corners, 'attribution': config.get('attribution', '')}
+    if keep_tif:
+        result['geotiffFile'] = str(tif)
+    return result
