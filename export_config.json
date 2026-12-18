@@ -8,7 +8,7 @@
   "osgeoRoot": null,
   "simplifyMeters": 0.05,
   "attributes": ["name", "building", "height", "building__levels", "source", "ifc_guid",
-                 "address", "year_built", "description"],
+                 "address", "year_built", "description", "area_m2", "floors"],
   "keepIntermediate": false,
   "basemap": {
     "terrainLayer": "Terrain Khab_City_terrain_EPSG32653",

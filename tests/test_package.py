@@ -79,6 +79,41 @@ class PackageTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_card_photos(self):
+        from PIL import Image
+        from export_cityengine import collect_attributes
+        from unittest.mock import Mock
+        folder = self.root / 'images'
+        folder.mkdir()
+        first = folder / 'фасад.jpg'
+        Image.new('RGB', (3000, 100), 'red').save(first)
+        Image.new('RGBA', (30, 20), 'blue').save(folder / 'plan.png')
+        (folder / 'bad.jpg').write_bytes(b'broken')
+        values = {'image_10':'images/plan.png', 'image_2':'images/фасад.jpg',
+                  'image_3':'images/absent.jpg', 'image_4':'images/../outside.jpg',
+                  'image_5':'images/bad.jpg', 'image_6':str(first), 'image_7':'images/фасад.jpg'}
+        ce = Mock()
+        ce.getAttributeList.return_value = list(values)
+        ce.getAttribute.side_effect = lambda obj, key: values[key]
+        self.job['projectRoot'] = str(self.root)
+        item = self.job['layers'][0]['objects'][0]
+        collect_attributes(ce, None, [], item, 'layer-1', [])
+        def export():
+            manifest = package.build(self.job, self.output)
+            self.assertEqual(manifest['attributeWarningCount'], 4)
+            with zipfile.ZipFile(self.output) as z:
+                p = json.loads(z.read(manifest['layers'][0]['path']))['features'][0]['properties']
+                self.assertEqual(p['attributes'], {'floors':4})
+                a, b, c = p['images']
+                self.assertEqual(a, b)
+                self.assertTrue(c.endswith('.png'))
+                self.assertEqual(len([s for s in z.namelist() if s.startswith('photos/')]), 2)
+                self.assertEqual(Image.open(package.io.BytesIO(z.read(a))).width, 2560)
+                return a
+        old = export()
+        Image.new('RGB', (3000, 100), 'green').save(first)
+        self.assertNotEqual(export(), old)
+
     def test_roundtrip_preserves_hole_attributes_and_location(self):
         manifest = package.build(self.job, self.output)
         with zipfile.ZipFile(self.output) as archive:

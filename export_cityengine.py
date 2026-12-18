@@ -110,14 +110,20 @@ def json_value(value, depth=0):
 
 def collect_attributes(ce, obj, names, item, layer_id, warnings):
     available = set(as_text(name) for name in ce.getAttributeList(obj))
-    for name in names:
+    photos = sorted((key for key in available if re.match(r'^image_[1-9][0-9]*$', key)),
+                    key=lambda key: (len(key), key))
+    for name in [key for key in names if key not in photos] + photos:
         if name not in available:
             continue
         value = ce.getAttribute(obj, name)
         try:
             converted = json_value(value)
             json.dumps(converted, ensure_ascii=False, allow_nan=False)
-            item['attributes'][name] = converted
+            if name in photos:
+                if converted is not None and converted != '':
+                    item.setdefault('photos', []).append([name, converted])
+            else:
+                item['attributes'][name] = converted
         except (TypeError, ValueError, OverflowError) as error:
             warning = {'id': item['id'], 'name': item['name'], 'layerId': layer_id,
                        'attribute': name, 'code': 'unsupported_attribute_value', 'reason': text_type(error)}
@@ -723,7 +729,7 @@ def run_export(status):
     stages = dict(selectionSeconds=round(time.time() - selection_started, 3),
                   batches=[], metadataSeconds=0., shadowHeightSeconds=0.)
     job = {'scene': as_text(scene), 'sourceCrs': as_text(crs), 'layers': [], 'skippedLayers': [], 'skippedObjects': [],
-           'attributeWarnings': [],
+           'attributeWarnings': [], 'projectRoot': os.path.dirname(os.path.dirname(ROOT)),
            'geometryMode': config['geometryMode'], 'scope': config['scope'],
            'simplifyMeters': config['simplifyMeters'], 'calibration': None,
            'basemap': config.get('basemap')}

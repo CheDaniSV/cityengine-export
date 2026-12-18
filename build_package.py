@@ -6,6 +6,7 @@ from collections import defaultdict
 from time import perf_counter
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import math
 import os
@@ -21,6 +22,7 @@ if os.name == 'nt' and hasattr(os, 'add_dll_directory'):
 
 import numpy as np
 from osgeo import ogr
+from PIL import Image, ImageOps
 from pyproj import CRS, Transformer
 from shapely import make_valid, polygons, union_all, transform, segmentize, from_wkb
 from shapely.geometry import shape, mapping, Polygon, MultiPolygon
@@ -317,6 +319,8 @@ def build_package(job, output, processing):
     handle, temporary = tempfile.mkstemp(prefix='citymap-', suffix='.tmp', dir=output.parent)
     os.close(handle)
     try:
+        photo_cache = {}
+        warnings = list(job.get('attributeWarnings', []))
         with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
             for order, layer in enumerate(job['layers']):
                 identifier = str(layer['id'])
@@ -370,6 +374,9 @@ def build_package(job, output, processing):
                         repaired_objects.append(dict(repairs[0], id=item['id'], name=item['name'], layerId=identifier))
                     properties = {'name': item['name'], 'layerId': identifier,
                                   'geometrySource': item['kind'], 'attributes': item.get('attributes', {})}
+                    photos = write_photos(archive, job, item, identifier, photo_cache, warnings)
+                    if photos:
+                        properties['images'] = photos
                     features.append({'type': 'Feature', 'id': item['id'], 'properties': properties,
                                      'geometry': mapping(geometry) if not visuals or visuals.wants('geometry') else None})
                     bounds.append(geometry.bounds)
@@ -401,6 +408,7 @@ def build_package(job, output, processing):
             manifest['bbox'] = [min(b[0] for b in bounds), min(b[1] for b in bounds),
                                 max(b[2] for b in bounds), max(b[3] for b in bounds)]
             manifest['featureCount'] = total
+            manifest['attributeWarningCount'] = len(warnings)
             if manifest['skippedObjects']:
                 manifest['exportStatus'] = 'with_skips'
             elif manifest['attributeWarningCount'] and manifest['exportStatus'] == 'complete':
@@ -415,10 +423,10 @@ def build_package(job, output, processing):
                 'exportedObjects': total, 'skippedObjectCount': len(manifest['skippedObjects']),
                 'skippedObjects': manifest['skippedObjects'], 'skippedLayers': manifest['skippedLayers'],
                 'fallbackObjectCount': len(fallback_objects), 'fallbackObjects': fallback_objects,
-                'repairedObjects': repaired_objects, 'attributeWarnings': job.get('attributeWarnings', [])}))
+                'repairedObjects': repaired_objects, 'attributeWarnings': warnings}))
         print('ZIP written. Checking archive integrity...', flush=True)
         with processing.measure('verify'), zipfile.ZipFile(temporary) as archive:
-            if any('components' in layer for layer in manifest['layers']):
+            if photo_cache or any('components' in layer for layer in manifest['layers']):
                 check_limits(archive, manifest, os.stat(temporary).st_size)
             if archive.testzip() is not None:
                 raise ValueError('ZIP integrity check failed')
@@ -439,6 +447,61 @@ def build_package(job, output, processing):
         print('WARNING: %d attributes omitted; geometry retained. See export-report.json.' %
               manifest['attributeWarningCount'], flush=True)
     return manifest
+
+
+def photo_bytes(path):
+    if path.stat().st_size > 64 * 1024**2:
+        raise ValueError('File exceeds 64 MiB')
+    if path.suffix.lower() == '.webp':
+        # QGIS on Windows ships Pillow without WebP support.
+        from osgeo import gdal
+        ds = gdal.OpenEx(str(path), gdal.OF_RASTER, allowed_drivers=['WEBP'])
+        if not ds or ds.RasterXSize * ds.RasterYSize > 50000000:
+            raise ValueError('Invalid or oversized WebP')
+        image = Image.fromarray(ds.ReadAsArray().transpose(1, 2, 0))
+    else:
+        image = Image.open(path, formats=['JPEG', 'PNG'])
+    with image:
+        if image.width * image.height > 50000000:
+            raise ValueError('Image exceeds 50 megapixels')
+        image.thumbnail((2560, 2560), Image.Resampling.LANCZOS)
+        clean = ImageOps.exif_transpose(image)
+        alpha = 'A' in clean.getbands() or 'transparency' in clean.info
+        clean = clean.convert('RGBA' if alpha else 'RGB')
+        clean.info.clear()
+        out = io.BytesIO()
+        clean.save(out, 'PNG' if alpha else 'JPEG', quality=92)
+        return out.getvalue(), 'png' if alpha else 'jpg'
+
+
+def write_photos(archive, job, item, layer_id, cache, warnings):
+    result = []
+    for key, raw in item.get('photos', []):
+        try:
+            if not isinstance(raw, str) or not job.get('projectRoot'):
+                raise ValueError('Expected a relative image path')
+            relative = Path(raw.strip().replace('\\', '/'))
+            if (relative.anchor or ':' in raw or '..' in relative.parts or not relative.parts
+                    or relative.parts[0] not in ('images', 'photos')
+                    or relative.suffix.lower() not in ('.jpg', '.jpeg', '.png', '.webp')):
+                raise ValueError('Use images/ or photos/ and JPEG, PNG or WebP')
+            root = Path(job['projectRoot']).resolve()
+            path = (root / relative).resolve()
+            if not path.is_relative_to(root / relative.parts[0]) or not path.is_file():
+                raise ValueError('Missing file or path outside image folder')
+            if path not in cache:
+                data, ext = photo_bytes(path)
+                target = 'photos/' + hashlib.sha256(data).hexdigest() + '.' + ext
+                if target not in archive.NameToInfo:
+                    archive.writestr(target, data, compress_type=zipfile.ZIP_STORED)
+                cache[path] = target
+            result.append(cache[path])
+        except (ValueError, TypeError, OSError, RuntimeError, Image.DecompressionBombError) as error:
+            reason = str(error) if isinstance(error, ValueError) else 'Unreadable image'
+            warnings.append(dict(id=item['id'], name=item['name'], layerId=layer_id,
+                                 attribute=key, code='invalid_image', reason=reason))
+            print('WARNING: image omitted:', item['id'], key, reason, flush=True)
+    return result
 
 
 def check_limits(archive, manifest, compressed_size):
