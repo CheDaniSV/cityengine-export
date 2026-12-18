@@ -372,6 +372,7 @@ class Visuals:
         self.to_map = Transformer.from_crs(crs, 3857, always_xy=True)
         self.to_geo = Transformer.from_crs(3857, 4326, always_xy=True)
         self.groups = defaultdict(list)
+        self.owners = defaultdict(list)
         self.shadows, self.outlines = [], []
 
     def wants(self, key):
@@ -399,13 +400,19 @@ class Visuals:
             chunks = []
         return shadow, chunks
 
-    def add(self, footprint, prepared):
+    def add(self, footprint, prepared, feature_index):
         shadow, chunks = prepared
         if shadow is not None:
             self.shadows.append(shadow)
             self.outlines.append(footprint)
         for material, data in chunks:
             self.groups[material].append(data)
+            if self.wants("model3d") and len(data):
+                runs = self.owners[material]
+                if runs and runs[-1][1] == feature_index:
+                    runs[-1][0] += len(data)
+                else:
+                    runs.append([len(data), feature_index])
 
     def write(self, archive, digest, converter, encode):
         result = {}
@@ -447,7 +454,7 @@ class Visuals:
             data[:, 0] -= west
             data[:, 1] = north - data[:, 1]
             if self.wants("model3d"):
-                part = dict(count=len(data), color=color)
+                part = dict(count=len(data), color=color, owners=self.owners[(color, file)])
                 if texture:
                     key = sha256(repr(texture.size).encode())
                     key.update(texture.tobytes())

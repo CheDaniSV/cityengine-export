@@ -276,6 +276,7 @@ class PackageTests(unittest.TestCase):
                         self.assertEqual(assets, [] if key == 'geometry' else [component['path']])
                     if key == 'model3d':
                         self.assertEqual(component['baseElevation'], 37)
+                        self.assertEqual(component['parts'][0]['owners'], [[12, 0]])
                         self.assertEqual(len(archive.read(component['path'])), 12 * 20)
                     if key == 'render2d':
                         self.assertEqual(component['maxZoom'], 21)
@@ -284,6 +285,20 @@ class PackageTests(unittest.TestCase):
                         self.assertTrue(all(archive.read(path).startswith(b'\x89PNG') for path in assets))
                     if key == 'shadows':
                         self.assertGreater(shape(json.loads(archive.read(component['path']))).area, 0)
+
+    def test_model_owners_share_material(self):
+        rectangle = Polygon(self.polygon.exterior)
+        write_shp(self.root / 'reference.shp', rectangle)
+        obj = self.root / 'geometry.obj'
+        write_obj(obj, rectangle)
+        self.job['calibration'] = {'shp': str(self.root / 'reference.shp'), 'obj': [str(obj)]}
+        layer = self.job['layers'][0]
+        layer['components'] = {'model3d': 'on'}
+        layer['objects'][0].update(kind='model', obj=[str(obj)])
+        layer['objects'].append(dict(layer['objects'][0], id='other'))
+        result = package.build(self.job, self.output)['layers'][0]
+        part = result['components']['model3d']['parts'][0]
+        self.assertEqual(part['owners'], [[12, 0], [12, 1]])
 
     def test_model_projection_and_calibration(self):
         rectangle = Polygon(self.polygon.exterior)

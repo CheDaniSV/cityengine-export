@@ -366,7 +366,7 @@ def build_package(job, output, processing):
                             raise ValueError('Visual components require OBJ geometry: ' + item['id'])
                         geometry = read_shp(item['shp'], crs)
                     if prepared:
-                        visuals.add(geometry, prepared)
+                        visuals.add(geometry, prepared, len(features))
                     geometry = polygonal(geometry.simplify(tolerance, preserve_topology=True))
                     repairs = []
                     geometry = wgs84_geometry(geometry, converter, repairs)
