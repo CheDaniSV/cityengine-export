@@ -69,7 +69,9 @@ ID берётся из полного CityEngine OID, который уже со
 
 ## GeoJSON
 
-FeatureCollection с Polygon/MultiPolygon; координаты в долготе и широте, без высоты. Feature.id — CityEngine ID, properties содержат name, layerId, geometrySource (shape/model) и attributes. Список переносимых атрибутов задаётся в конфигурации.
+FeatureCollection с Polygon/MultiPolygon; координаты в долготе и широте, без высоты. Feature.id — CityEngine ID, properties содержат name, layerId, geometrySource (shape/model) и attributes.
+
+В [export_config.json](export_config.json) параметр `"exportAllAttributes": true` включает все поля, которые `ce.getAttributeList(obj)` возвращает для конкретного объекта. Список `attributes` в этом режиме можно не задавать. В ZIP могут попасть служебные поля, поэтому перед публикацией проверьте содержимое. Для выборочного экспорта поставьте `false` и перечислите имена в `attributes`. Старые конфигурации без переключателя продолжают использовать список. Оба режима обрабатывают фотографии `image_N` отдельно.
 
 Контуры моделей получаются объединением проекций треугольников; вертикальные грани с нулевой площадью отбрасываются. Отверстия остаются, если их не перекрывает другая геометрия того же объекта. Проекции разных объектов не объединяются. Межслойное перекрытие и глубина 3D не воспроизводятся.
 
@@ -77,7 +79,7 @@ FeatureCollection с Polygon/MultiPolygon; координаты в долгот�
 
 ## Поля карточки
 
-В CityEngine выберите исходный объект, например shape здания. В Inspector откройте **Object Attributes → … → Add new object attribute**. Для адреса используйте `address` (STR), для года постройки — `year_built` (FLOAT), для описания — `description` (STR). Эти поля уже включены в `attributes` файла [`export_config.json`](export_config.json). Для нового поля добавьте в этот список точное имя из CityEngine. Имя объекта в Scene Editor попадает в `properties.name`, а значения добавленных полей — в `properties.attributes`. [Документация Inspector](https://doc.arcgis.com/en/cityengine/2025.0/help/help-inspector.htm)
+В CityEngine выберите исходный объект, например shape здания. В Inspector откройте **Object Attributes → … → Add new object attribute**. Для адреса используйте `address` (STR), для года постройки — `year_built` (FLOAT), для описания — `description` (STR). Имя объекта в Scene Editor попадает в `properties.name`, а значения добавленных полей — в `properties.attributes`. Неизвестные заполненные поля сайт показывает в «Прочих характеристиках». [Документация Inspector](https://doc.arcgis.com/en/cityengine/2025.0/help/help-inspector.htm)
 
 Сайт может получить выбранный полигон через `queryRenderedFeatures` в MapLibre и найти исходную запись GeoJSON по ID слоя и `Feature.id`. Карточка берёт поля из этой записи. Один GeoJSON слоя уже содержит отдельные записи для объектов. Составная модель внутри одного исходного shape даёт одну запись, даже если CGA создал несколько зданий. Для отдельных карточек у таких зданий нужны отдельные исходные shapes или отдельное выделение частей при экспорте. [Документация MapLibre](https://maplibre.org/maplibre-gl-js/docs/API/classes/Map/#queryrenderedfeatures)
 

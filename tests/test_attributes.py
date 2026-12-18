@@ -4,10 +4,38 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from export_cityengine import as_text, json_value, collect_attributes
+from export_cityengine import as_text, json_value, collect_attributes, attribute_filter
 
 
 class AttributeTests(unittest.TestCase):
+    def test_automatic_and_legacy_selection(self):
+        class CE(object):
+            def getAttributeList(self, obj):
+                return list(obj) + ['broken']
+
+            def getAttribute(self, obj, key):
+                return obj[key]
+
+        obj = {'name': 'School', 'image_10': 'images/b.jpg', 'image_2': 'images/a.jpg',
+               u'\u041a\u043e\u0434': 0, 'custom': False, 'nested': {'list': [1, 2]}}
+        for config in ({'exportAllAttributes': True}, {'exportAllAttributes': True, 'attributes': ['name']},
+                       {'exportAllAttributes': False, 'attributes': ['name', 'image_2']}, {'attributes': ['name']}):
+            item = {'id': '1', 'name': 'School', 'attributes': {}}
+            warnings = []
+            collect_attributes(CE(), obj, attribute_filter(config), item, 'schools', warnings)
+            self.assertEqual(item['photos'], [['image_2', 'images/a.jpg'], ['image_10', 'images/b.jpg']])
+            if config.get('exportAllAttributes'):
+                self.assertEqual(item['attributes'], dict((k,v) for k,v in obj.items() if not k.startswith('image_')))
+                self.assertEqual([w['code'] for w in warnings], ['attribute_read_failed'])
+            else:
+                self.assertEqual(item['attributes'], {'name': 'School'})
+                self.assertEqual(warnings, [])
+
+    def test_invalid_export_mode(self):
+        self.assertRaises(ValueError, attribute_filter, {'exportAllAttributes': 'false'})
+        self.assertRaises(ValueError, attribute_filter, {'attributes': 'name'})
+        self.assertEqual(attribute_filter({}), [])
+
     def test_utf8_bytes_and_unicode_preserve_names_and_keys(self):
         name = u'\u0416\u0438\u043b\u043e\u0439 \u0434\u043e\u043c'
         self.assertEqual(as_text(name), name)

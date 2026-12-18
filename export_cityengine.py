@@ -108,14 +108,32 @@ def json_value(value, depth=0):
     raise TypeError('Unsupported attribute type: ' + text_type(type(value)))
 
 
+def attribute_filter(config):
+    """None selects the object's own fields. Older configs retain their allowlist."""
+    export_all = config.get('exportAllAttributes', False)
+    if not isinstance(export_all, bool):
+        raise ValueError('exportAllAttributes must be true or false')
+    if export_all:
+        return None
+    names = config.get('attributes', [])
+    if not isinstance(names, list) or not all(isinstance(key, string_types) for key in names):
+        raise ValueError('attributes must be a list of field names')
+    return names
+
+
 def collect_attributes(ce, obj, names, item, layer_id, warnings):
     available = set(as_text(name) for name in ce.getAttributeList(obj))
     photos = sorted((key for key in available if re.match(r'^image_[1-9][0-9]*$', key)),
                     key=lambda key: (len(key), key))
-    for name in [key for key in names if key not in photos] + photos:
-        if name not in available:
+    fields = available.difference(photos)
+    selected = sorted(fields) if names is None else [key for key in names if key in fields]
+    for name in selected + photos:
+        try:
+            value = ce.getAttribute(obj, name)
+        except Exception as error:
+            warnings.append({'id': item['id'], 'name': item['name'], 'layerId': layer_id,
+                             'attribute': name, 'code': 'attribute_read_failed', 'reason': as_text(error)})
             continue
-        value = ce.getAttribute(obj, name)
         try:
             converted = json_value(value)
             json.dumps(converted, ensure_ascii=False, allow_nan=False)
@@ -702,6 +720,7 @@ def run_export(status):
     else:
         from cityengine import CE, OBJExportModelSettings, SHPExportShapeSettings
     config = load_config()
+    attribute_names = attribute_filter(config)
     if config['scope'] not in ('selection', 'scene'):
         raise ValueError('scope must be selection or scene')
     if config['geometryMode'] not in ('auto', 'shapes', 'models'):
@@ -822,7 +841,7 @@ def run_export(status):
             kind, batch_kind = geometry_and_batch(ce, obj, mode, oid in static_root_ids)
             item = {'id': oid, 'name': as_text(ce.getName(obj)), 'attributes': {},
                     'kind': kind}
-            collect_attributes(ce, obj, config.get('attributes', []), item, layer_id, job['attributeWarnings'])
+            collect_attributes(ce, obj, attribute_names, item, layer_id, job['attributeWarnings'])
             batches[batch_kind][0].append(obj)
             batches[batch_kind][1].append(item)
             entry['objects'].append(item)
