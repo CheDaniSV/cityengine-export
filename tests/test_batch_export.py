@@ -63,6 +63,26 @@ class BatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             exporter.component_options({'components': {'geometry': False}}, 'id', 'test')
 
+    def test_progress_only_reports_success_after_export_returns(self):
+        output = str(self.root / 'карта.zip')
+        with patch.object(exporter, 'ExportStatus') as dialog, patch.object(exporter, 'run_export') as work:
+            status = dialog.return_value
+            work.return_value = None
+            self.assertIsNone(exporter.run())
+            status.send.assert_not_called()
+            status.close.assert_called_once()
+            status.reset_mock()
+            work.return_value = output
+            self.assertEqual(exporter.run(), output)
+            status.send.assert_called_once_with(output, 'done')
+            status.close.assert_called_once()
+            status.reset_mock()
+            work.side_effect = RuntimeError('ZIP failed')
+            with self.assertRaisesRegex(RuntimeError, 'ZIP failed'):
+                exporter.run()
+            status.send.assert_called_once_with('ZIP failed', 'error')
+            status.close.assert_called_once()
+
     def test_material_settings_for_visual_export(self):
         self.write_log()
         calls = []

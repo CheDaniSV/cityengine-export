@@ -1,4 +1,4 @@
-"""Layer options in the QGIS worker, independent of CityEngine's Python version."""
+"""Layer options and export status in the QGIS Python environment."""
 import json
 import os
 from pathlib import Path
@@ -8,9 +8,7 @@ KEYS = ("geometry", "shadows", "render2d", "model3d")
 STATES = ("on", "hidden", "omit")
 
 
-def choose(path):
-    path = Path(path)
-    rows = json.loads(path.read_bytes())
+def widgets():
     apps = Path(sys.executable).parents[1] / "apps"
     for version in ("qt6", "Qt5"):
         directory = apps / version
@@ -18,13 +16,20 @@ def choose(path):
             os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(directory / "plugins" / "platforms")
             os.environ["PATH"] = str(directory / "bin") + os.pathsep + os.environ["PATH"]
             if hasattr(os, "add_dll_directory"):
-                handle = os.add_dll_directory(str(directory / "bin"))
+                widgets.dll_handle = os.add_dll_directory(str(directory / "bin"))
             break
     try:
         from PyQt6 import QtWidgets as qt
     except ImportError:
         from PyQt5 import QtWidgets as qt
 
+    return qt
+
+
+def choose(path):
+    path = Path(path)
+    rows = json.loads(path.read_bytes())
+    qt = widgets()
     app = qt.QApplication.instance() or qt.QApplication([])
     dialog = qt.QDialog()
     dialog.setWindowTitle("CityEngine · Экспорт слоёв")
@@ -85,3 +90,133 @@ def choose(path):
     export.setDefault(True)
     dialog.resize(850, min(650, 200 + len(rows) * 32))
     path.write_text(json.dumps(rows if dialog.exec() else None), encoding="utf-8")
+
+
+def show_progress(stream):
+    from queue import SimpleQueue, Empty
+    from threading import Thread
+    from time import monotonic
+
+    qt = widgets()
+    if qt.__name__.startswith("PyQt6"):
+        from PyQt6.QtCore import QTimer, Qt
+        flags = Qt.WindowType
+    else:
+        from PyQt5.QtCore import QTimer, Qt
+        flags = Qt
+    app = qt.QApplication.instance() or qt.QApplication([])
+    events = SimpleQueue()
+
+    def receive():
+        # A broken pipe or a terminated host must never look like a successful export.
+        for line in stream:
+            try:
+                state, message = json.loads(line)
+            except ValueError:
+                break
+            events.put((state, message))
+            if state in ("done", "error"):
+                return
+        events.put(("error", "Связь с CityEngine прервалась."))
+
+    class Window(qt.QWidget):
+        finished = False
+
+        def closeEvent(self, event):
+            if not self.finished:
+                event.ignore()
+                self.showMinimized()
+            else:
+                event.accept()
+
+    window = Window()
+    window.setWindowTitle("CityEngine · Экспорт карты")
+    window.setWindowFlag(flags.WindowStaysOnTopHint)
+    window.setWindowFlag(flags.WindowMaximizeButtonHint, False)
+    window.setFixedWidth(460)
+    window.setStyleSheet("""
+        QWidget {background: white; color: #20394a; font: 10pt 'Segoe UI'}
+        #heading {font: bold 14pt 'Segoe UI'}
+        QProgressBar {background: #e4efee; border: none}
+        QProgressBar::chunk, QPushButton {background: #087e72}
+        QPushButton {padding: 7px 14px; color: white; border-radius: 6px}
+    """)
+    layout = qt.QVBoxLayout(window)
+    layout.setContentsMargins(22, 18, 22, 18)
+    layout.setSpacing(12)
+    heading = qt.QLabel("Идёт экспорт карты")
+    heading.setObjectName("heading")
+    stage = qt.QLabel("Подготовка данных")
+    detail = qt.QLabel("Дождитесь сообщения о готовности. В папке ещё может лежать ZIP от прошлого экспорта.")
+    elapsed = qt.QLabel()
+    bar = qt.QProgressBar()
+    bar.setRange(0, 0)
+    bar.setFixedHeight(6)
+    for label in (stage, detail):
+        label.setWordWrap(True)
+        label.setTextFormat(type(label.textFormat())(0))
+    for control in (heading, stage, bar, detail):
+        layout.addWidget(control)
+    actions = qt.QHBoxLayout()
+    layout.addLayout(actions)
+    actions.addWidget(elapsed)
+    actions.addStretch()
+    folder = qt.QPushButton("Открыть папку")
+    close = qt.QPushButton("Закрыть")
+    close.clicked.connect(window.close)
+    for button in (folder, close):
+        actions.addWidget(button)
+        button.hide()
+
+    started = monotonic()
+    timer = QTimer(window)
+
+    def update():
+        minutes, seconds = divmod(int(monotonic() - started), 60)
+        elapsed.setText(f"Время {minutes:02}:{seconds:02}")
+        try:
+            while True:
+                state, message = events.get_nowait()
+                if state == "working":
+                    stage.setText(message)
+                    window.adjustSize()
+                    continue
+                timer.stop()
+                window.finished = True
+                bar.hide()
+                close.show()
+                if state == "done" and Path(message).is_file():
+                    path = Path(message)
+                    heading.setText("Экспорт завершён")
+                    heading.setStyleSheet("color: #087e72")
+                    stage.setText("ZIP проверен и готов к загрузке на сайт.")
+                    detail.setText(str(path))
+                    folder.clicked.connect(lambda: os.startfile(str(path.parent)))
+                    folder.show()
+                else:
+                    heading.setText("Готовность ZIP не подтверждена")
+                    heading.setStyleSheet("color: #ac382a")
+                    stage.setText("Не загружайте архив. Проверьте консоль CityEngine.")
+                    detail.setText(message[:350])
+                window.setWindowTitle(heading.text())
+                window.showNormal()
+                window.adjustSize()
+                window.move(screen.right() - window.width() - 32, screen.bottom() - window.height() - 80)
+                window.raise_()
+                return
+        except Empty:
+            pass
+
+    timer.timeout.connect(update)
+    timer.start(200)
+    update()
+    window.show()
+    screen = app.primaryScreen().availableGeometry()
+    window.move(screen.right() - window.width() - 32, screen.bottom() - window.height() - 80)
+    Thread(target=receive, daemon=True).start()
+    print("ready", flush=True)
+    app.exec()
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--progress"]:
+    show_progress(sys.stdin)

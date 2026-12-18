@@ -163,13 +163,50 @@ def runtime(config):
     return exe, env
 
 
-def worker(exe, env, args):
+class ExportStatus(object):
+    """Keep the UI responsive even while a blocking CityEngine export is running."""
+    process = None
+
+    def start(self, exe, env):
+        self.process = subprocess.Popen([exe, '-u', os.path.join(ROOT, 'component_dialog.py'), '--progress'],
+                                        env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        if self.process.stdout.readline().strip() != b'ready':
+            raise RuntimeError('Could not open the export progress window.')
+
+    def send(self, message, state='working'):
+        if self.process is None:
+            return
+        try:
+            line = json.dumps([state, message], ensure_ascii=True)
+            self.process.stdin.write((line + '\n').encode('ascii'))
+            self.process.stdin.flush()
+        except (IOError, OSError):
+            progress('Progress window unavailable. Check the console for the final export status.')
+
+    def close(self):
+        if self.process is not None:
+            try:
+                self.process.stdin.close()
+            except (IOError, OSError):
+                pass
+            self.process.stdout.close()
+
+
+def worker(exe, env, args, status=None):
     # No shell: paths, spaces and Cyrillic are passed as separate arguments.
     process = subprocess.Popen([exe, '-u', os.path.join(ROOT, 'build_package.py')] + args,
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     for line in iter(process.stdout.readline, b''):
-        print(line.decode('utf-8', 'replace').rstrip())
+        text = line.decode('utf-8', 'replace').rstrip()
+        print(text)
         sys.stdout.flush()
+        if status:
+            if text.startswith('Processing '):
+                status.send(u'Обработка слоя «' + text[11:].rsplit(': ', 1)[0] + u'»')
+            elif text.startswith('ZIP written.'):
+                status.send(u'Проверка целостности ZIP')
+            elif text.startswith('ZIP integrity OK.'):
+                status.send(u'Сохранение проверенного ZIP')
     if process.wait():
         raise RuntimeError('Package builder failed; see output above. Previous ZIP is unchanged.')
 
@@ -604,6 +641,20 @@ def component_options(config, identifier, name):
 
 
 def run():
+    status = ExportStatus()
+    try:
+        output = run_export(status)
+        if output:
+            status.send(output, 'done')
+        return output
+    except BaseException as error:
+        status.send(as_text(error), 'error')
+        raise
+    finally:
+        status.close()
+
+
+def run_export(status):
     output_dir = os.path.join(ROOT, 'exports')
     output = os.path.join(output_dir, 'citymap-' + time.strftime('%Y-%m-%d') + '.zip')
     if sys.platform.startswith('java'):
@@ -670,9 +721,12 @@ def run():
                 return
         finally:
             os.unlink(path)
+    if config.get('showProgressDialog', config.get('showComponentDialog', True)):
+        status.start(exe, env)
     settings_by_id = dict((row['id'], row['states']) for row in choices)
     staging = tempfile.mkdtemp(prefix='citymap-', dir=output_dir)
     progress('Intermediate files (kept on failure): ' + staging)
+    status.send(u'Подготовка подложки')
     job['basemap'] = export_terrain_basemap(ce, OBJExportModelSettings, config.get('basemap'), staging, crs)
     calibration_object = None
     count = 0
@@ -695,6 +749,7 @@ def run():
                 count += len(selected_by_layer[layer_id])
             job['skippedLayers'].append(dict(id=layer_id, name=as_text(ce.getName(layer)), reason='Excluded'))
             continue
+        status.send(u'Экспорт слоя «{0}»'.format(as_text(ce.getName(layer))))
         objects = layer_objects(ce, layer, selected_by_layer, static_root_ids)
         entry = {'id': layer_id, 'name': as_text(ce.getName(layer)), 'visible': bool(ce.isVisible(layer)),
                  'objects': [], 'components': states}
@@ -771,6 +826,7 @@ def run():
         folder = os.path.join(staging, 'calibration')
         os.makedirs(folder)
         shp = os.path.join(folder, 'reference.shp')
+        status.send(u'Проверка географической привязки')
         progress('Exporting reference SHP for coordinate verification...')
         export_shp(ce, SHPExportShapeSettings, calibration_object, shp)
         progress('Reference SHP ready. Exporting reference OBJ...')
@@ -783,9 +839,11 @@ def run():
         f.write(json.dumps(job, ensure_ascii=False, allow_nan=False))
     progress('Starting GeoJSON conversion and ZIP build: %d layers, %d objects' %
              (len(job['layers']), sum(len(layer['objects']) for layer in job['layers'])))
-    worker(exe, env, ['--job', job_path, '--output', output])
+    status.send(u'Подготовка слоёв и сборка ZIP')
+    worker(exe, env, ['--job', job_path, '--output', output], status)
     # Only remove the exact directory created by this invocation, and only on success.
     if not config.get('keepIntermediate', False):
+        status.send(u'Удаление временных файлов')
         progress('ZIP build complete. Removing intermediate files...')
         import shutil
         resolved_staging = os.path.normcase(canonical_path(staging))
