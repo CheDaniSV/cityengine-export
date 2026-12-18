@@ -1,4 +1,4 @@
-"""Prepare a flat basemap from CityEngine's georeferenced, textured terrain OBJ."""
+"""Prepare matching imagery and elevation grids from the CityEngine terrain OBJ."""
 from pathlib import Path
 import math
 
@@ -16,8 +16,8 @@ def local_file(root, name):
     return path
 
 
-def read_texture_mapping(obj):
-    vertices, uv, pairs, libraries = [], [], [], []
+def read_texture_mapping(obj, relief=None):
+    vertices, uv, pairs, libraries = [], [], set(), []
     materials = set()
     material = None
     with obj.open(encoding='utf-8-sig', errors='strict') as source:
@@ -27,7 +27,7 @@ def read_texture_mapping(obj):
                 continue
             key = fields[0]
             if key == 'v':
-                vertices.append((float(fields[1]), -float(fields[3])))
+                vertices.append((float(fields[1]), -float(fields[3]), float(fields[2])))
             elif key == 'vt':
                 uv.append((float(fields[1]), float(fields[2])))
             elif key == 'mtllib':
@@ -47,7 +47,7 @@ def read_texture_mapping(obj):
                     ti = ti - 1 if ti > 0 else len(uv) + ti
                     if not (0 <= vi < len(vertices) and 0 <= ti < len(uv)):
                         raise ValueError('Invalid terrain OBJ vertex/UV index')
-                    pairs.append((vi, ti))
+                    pairs.add((vi, ti))
     textures = {}
     for library in libraries:
         current = None
@@ -67,7 +67,7 @@ def read_texture_mapping(obj):
     files = {textures[m] for m in materials}
     if len(files) != 1:
         raise ValueError('Terrain uses multiple textures; a single basemap image is required')
-    pairs = sorted(set(pairs))
+    pairs = sorted(pairs)
     coords = np.array([vertices[v] for v, _ in pairs])
     texture_uv = np.array([uv[t] for _, t in pairs])
     if not np.isfinite(coords).all() or not np.isfinite(texture_uv).all():
@@ -75,6 +75,9 @@ def read_texture_mapping(obj):
     if texture_uv.min() < -1e-6 or texture_uv.max() > 1 + 1e-6:
         raise ValueError('Repeated/tiled terrain UV coordinates are not supported')
     design = np.column_stack((texture_uv, np.ones(len(texture_uv))))
+    if relief is not None:
+        relief.update(uv=texture_uv, heights=coords[:, 2])
+    coords = coords[:, :2]
     affine, _, rank, _ = np.linalg.lstsq(design, coords, rcond=None)
     if rank != 3 or abs(np.linalg.det(affine[:2])) < 1e-12:
         raise ValueError('Terrain UV mapping is degenerate')
@@ -82,6 +85,38 @@ def read_texture_mapping(obj):
     if residual > 0.05:
         raise ValueError('Terrain UV mapping is not affine: residual %.3f m exceeds 0.05 m' % residual)
     return files.pop(), affine, residual
+
+
+def elevation_grid(relief, affine, crs, corners, output):
+    """Sample scene Y (metres) at pixel centres of the Web Mercator image extent."""
+    from scipy.interpolate import RegularGridInterpolator, LinearNDInterpolator
+    uv, heights = relief['uv'], relief['heights']
+    if heights.min() < -12000 or heights.max() > 12000:
+        raise ValueError('Terrain height outside supported range')
+    u, i = np.unique(uv[:, 0], return_inverse=True)
+    v, j = np.unique(uv[:, 1], return_inverse=True)
+    if len(u)*len(v) <= len(uv):
+        grid = np.full((len(v), len(u)), np.nan)
+        grid[j, i] = heights
+    else:
+        grid = None
+    if grid is not None and np.isfinite(grid).all():
+        sample = RegularGridInterpolator((u, v), grid.T)
+    else:
+        sample = LinearNDInterpolator(uv, heights)
+    project = Transformer.from_crs(4326, 3857, always_xy=True)
+    west, north = project.transform(*corners[0])
+    east, south = project.transform(*corners[2])
+    to_scene = Transformer.from_crs(3857, crs, always_xy=True)
+    size = min(2048, max(2, round(math.sqrt(len(uv)))))
+    axis = (np.arange(size)+.5)/size
+    x, y = to_scene.transform(*np.meshgrid(west+axis*(east-west), north+axis*(south-north)))
+    points = (np.stack((x, y), axis=-1)-affine[2]) @ np.linalg.inv(affine[:2])
+    values = sample(np.clip(points, [u[0], v[0]], [u[-1], v[-1]]))
+    if not np.isfinite(values).all():
+        raise ValueError('Terrain does not cover the image')
+    values.astype('<f4').tofile(output)
+    return {'size': size, 'file': str(output)}
 
 
 def prepare_terrain_image(config):
@@ -93,7 +128,8 @@ def prepare_terrain_image(config):
     if isinstance(max_size, bool) or not isinstance(max_size, int) or not 256 <= max_size <= 16384:
         raise ValueError('Basemap maxSize must be an integer from 256 to 16384')
     print('Preparing terrain basemap: reading texture and checking UV georeferencing...', flush=True)
-    texture, affine, residual = read_texture_mapping(obj)
+    relief = {}
+    texture, affine, residual = read_texture_mapping(obj, relief)
     image = gdal.Open(str(texture), gdal.GA_ReadOnly)
     if image is None or image.RasterCount not in (1, 2, 3, 4):
         raise ValueError('Unsupported terrain texture image')
@@ -139,6 +175,7 @@ def prepare_terrain_image(config):
     warped, vrt, image = None, None, None
     print('Terrain basemap ready: ' + str(png), flush=True)
     result = {'file': str(png), 'coordinates': corners, 'attribution': config.get('attribution', '')}
+    result['elevation'] = elevation_grid(relief, affine, crs, corners, obj.parent / 'elevation.bin')
     if keep_tif:
         result['geotiffFile'] = str(tif)
     return result

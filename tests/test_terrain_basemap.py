@@ -75,6 +75,15 @@ class TerrainBasemapTests(unittest.TestCase):
         self.assertTrue(image.is_file())
         self.assertEqual(len(entry['coordinates']), 4)
 
+    def test_scene_y_elevation_keeps_absolute_height_and_north(self):
+        text = self.obj.read_text().replace(' 0 -5350064', ' 50 -5350064').replace(' 0 -5350000', ' 30 -5350000')
+        self.obj.write_text(text)
+        files = {}
+        entry, _ = prepare_basemap(self.config, files)
+        dem = entry['elevation']
+        self.assertEqual(dem['size'], 2)
+        np.testing.assert_allclose(np.fromfile(files[dem['path']], '<f4'), [45, 45, 35, 35], atol=.2)
+
     def test_complete_zip_contains_terrain_image_and_corners(self):
         shp = self.root / 'shape.shp'
         write_shp(shp, Polygon([(500000, 5350000), (500064, 5350000),
@@ -91,6 +100,7 @@ class TerrainBasemapTests(unittest.TestCase):
             self.assertEqual(archive.read(stored['basemap']['path']), (self.root / 'basemap.png').read_bytes())
             self.assertNotIn('geotiff', stored['basemap'])
             self.assertNotIn('basemap/terrain.tif', archive.namelist())
+            self.assertEqual(len(archive.read(stored['basemap']['elevation']['path'])), 16)
         self.config['includeGeoTiff'] = True
         build(job, output)
         with zipfile.ZipFile(output) as archive:
@@ -129,6 +139,7 @@ class TerrainBasemapTests(unittest.TestCase):
             def export(self, layers, settings, interactive):
                 outer.assertEqual(layers, ['terrain'])
                 outer.assertEqual(settings.values['setTerrainLayers'], 'TERRAIN_ALL_SELECTED')
+                outer.assertEqual(settings.values['setTerrainMeshResolution'], [512, 512])
                 outer.assertEqual(settings.values['setTextureCoordinates'], 'FIRST')
                 outer.assertTrue(settings.values['setCollectTextures'])
                 Path(settings.values['setOutputPath'], 'terrain.obj').touch()

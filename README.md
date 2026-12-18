@@ -5,7 +5,7 @@
 ## Что понадобится
 
 - Windows и ArcGIS CityEngine с поддержкой Python. Экспорт проверен на CityEngine 2025.0.
-- QGIS или OSGeo4W с GDAL, Shapely 2, NumPy, pyproj, Pillow и PyQt. Сборка ZIP проверена с QGIS 4.4.0.
+- QGIS или OSGeo4W с GDAL, Shapely 2, NumPy, SciPy, pyproj, Pillow и PyQt. Сборка ZIP проверена с QGIS 4.4.0.
 - Сцена CityEngine с географической привязкой в проекционной системе координат с единицами в метрах.
 
 ## Установка

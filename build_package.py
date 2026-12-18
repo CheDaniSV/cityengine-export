@@ -248,6 +248,10 @@ def prepare_basemap(config, extra_files=None):
         raise FileNotFoundError(path)
     entry = {'type': 'image', 'path': 'basemap/image' + path.suffix.lower(),
              'coordinates': coordinates, 'attribution': config.get('attribution', '')}
+    if extra_files is not None and config.get('elevation'):
+        terrain = config['elevation']
+        entry['elevation'] = {'path': 'basemap/elevation.bin', 'size': terrain['size']}
+        extra_files['basemap/elevation.bin'] = Path(terrain['file'])
     if extra_files is not None and config.get('geotiffFile'):
         geotiff = Path(config['geotiffFile'])
         if not geotiff.is_file():

@@ -629,7 +629,7 @@ def export_terrain_basemap(ce, settings_class, config, staging, crs):
     os.makedirs(directory)
     settings = obj_settings(settings_class, directory, 'MODEL_GEOMETRY')
     settings.setTerrainLayers('TERRAIN_ALL_SELECTED')
-    settings.setTerrainMeshResolution([16, 16])
+    settings.setTerrainMeshResolution([512, 512])
     settings.setSimplifyTerrainMeshes(False)
     settings.setFileGranularity('MEMORY_BUDGET')
     settings.setMemoryBudget(0)

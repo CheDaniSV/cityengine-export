@@ -469,4 +469,5 @@ class Visuals:
             result["render2d"]["coordinates"] = [self.to_geo.transform(*p) for p in corners]
         if self.wants("model3d"):
             result["model3d"] = write_model(archive, prefix, binary, [lon, lat], parts)
+            result["model3d"]["baseElevation"] = float(base)
         return result

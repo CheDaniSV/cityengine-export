@@ -221,6 +221,7 @@ class PackageTests(unittest.TestCase):
         write_shp(self.root / 'reference.shp', rectangle)
         obj = self.root / 'geometry.obj'
         write_obj(obj, rectangle)
+        obj.write_text(obj.read_text().replace(' 10 -', ' 47 -').replace(' 0 -', ' 37 -'))
         self.job['calibration'] = {'shp': str(self.root / 'reference.shp'), 'obj': [str(obj)]}
         layer = self.job['layers'][0]
         layer['objects'][0].update(kind='model', obj=[str(obj)])
@@ -239,6 +240,7 @@ class PackageTests(unittest.TestCase):
                     if key != 'render2d':
                         self.assertEqual(assets, [] if key == 'geometry' else [component['path']])
                     if key == 'model3d':
+                        self.assertEqual(component['baseElevation'], 37)
                         self.assertEqual(len(archive.read(component['path'])), 12 * 20)
                     if key == 'render2d':
                         self.assertEqual(component['maxZoom'], 21)
