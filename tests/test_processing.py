@@ -7,12 +7,22 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_package  # QGIS DLL search path on Windows
 from processing import Processing
-from visuals import draw_tile, merge_shadows
+from visuals import draw_tile, merge_shadows, valid_world_shadow
 import numpy as np
 from shapely import box, union_all
 
 
 class ProcessingTests(unittest.TestCase):
+    def test_collapsed_shadow_after_reprojection(self):
+        from shapely import Polygon, MultiPolygon
+        square = box(135, 48, 135.001, 48.001)
+        collapsed = Polygon([(136, 48), (136, 48), (136, 48.001), (136, 48)])
+        fixed = valid_world_shadow(MultiPolygon([square, collapsed]))
+        self.assertTrue(fixed.is_valid)
+        self.assertTrue(fixed.equals(square))
+        with self.assertRaisesRegex(ValueError, 'area change'):
+            valid_world_shadow(Polygon([(0, 0), (1, 1), (0, 1), (1, 0)]))
+
     def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)

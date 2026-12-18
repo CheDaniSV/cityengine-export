@@ -7,10 +7,10 @@ import math
 import numpy as np
 from PIL import Image, ImageChops
 from pyproj import Transformer
-from shapely import polygons, union_all, transform, get_parts, from_wkb, STRtree, box
+from shapely import polygons, union_all, transform, get_parts, from_wkb, STRtree, box, make_valid
 from shapely.affinity import translate
 from shapely.errors import GEOSException
-from shapely.geometry import Polygon, mapping
+from shapely.geometry import Polygon, MultiPolygon, mapping
 
 SUN = math.sqrt(.5) / math.tan(math.radians(47))
 
@@ -84,18 +84,37 @@ def png(image):
     return stream.getvalue()
 
 
+def polygons_only(geometry):
+    if geometry.geom_type == "Polygon":
+        if not geometry.is_empty:
+            yield geometry
+    elif hasattr(geometry, "geoms"):
+        for part in geometry.geoms:
+            yield from polygons_only(part)
+
+
+def valid_world_shadow(world):
+    # Conversion to degrees can collapse slivers or introduce ring crossings.
+    if world.is_valid:
+        return world
+    parts = []
+    for polygon in polygons_only(world):
+        if polygon.is_valid:
+            parts.append(polygon)
+        else:
+            parts.extend(polygons_only(make_valid(polygon)))
+    repaired = MultiPolygon(parts)
+    if not repaired.is_valid:
+        repaired = union_all(parts)
+    if not repaired.is_valid or abs(repaired.area - world.area) > max(1e-14, world.area * 1e-6):
+        raise ValueError("Invalid shadow geometry or excessive area change after reprojection")
+    return repaired
+
+
 def merge_shadows(shadows, outlines, processing):
     """Cache the unsimplified visible shadow in fixed, metre-aligned cells."""
     def whole():
         return union_all(shadows, grid_size=.02).difference(union_all(outlines))
-
-    def polygons_only(geometry):
-        if geometry.geom_type == "Polygon":
-            if not geometry.is_empty:
-                yield geometry
-        elif hasattr(geometry, "geoms"):
-            for part in geometry.geoms:
-                yield from polygons_only(part)
 
     def spatial():
         size = 512
@@ -159,7 +178,6 @@ def merge_shadows(shadows, outlines, processing):
             print("Spatial shadow merge failed, retrying whole layer:", error, flush=True)
             simplified = whole().simplify(.12)
         if not simplified.is_valid:
-            from shapely import make_valid
             simplified = union_all(list(polygons_only(make_valid(simplified))))
             if not simplified.is_valid:
                 raise ValueError("Invalid shadow geometry after merging")
@@ -401,9 +419,11 @@ class Visuals:
                 shadow = union_all([g for g in get_parts(shadow) if g.area > 0])
             if shadow.area > 0:
                 world = transform(shadow, lambda xy: np.column_stack(converter.transform(*xy.T)))
-                path = prefix + ".geojson"
-                archive.writestr(path, encode(mapping(world)))
-                result["shadows"] = dict(path=path)
+                world = valid_world_shadow(world)
+                if world.area > 0:
+                    path = prefix + ".geojson"
+                    archive.writestr(path, encode(mapping(world)))
+                    result["shadows"] = dict(path=path)
         if self.groups:
             result.update(self.write_meshes(archive, prefix))
         for key, component in result.items():
