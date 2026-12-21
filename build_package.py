@@ -314,6 +314,7 @@ def build_package(job, output, processing):
     output.parent.mkdir(parents=True, exist_ok=True)
     bounds = []
     layer_ids = set()
+    model_stats = []
     total = 0
     repaired_objects = []
     handle, temporary = tempfile.mkstemp(prefix='citymap-', suffix='.tmp', dir=output.parent)
@@ -390,6 +391,9 @@ def build_package(job, output, processing):
                     components = visuals.write(archive, digest, converter, json_bytes) if visuals else None
                 if visuals and not components:
                     raise ValueError('No requested components available for ' + layer['name'])
+                if visuals and visuals.stats:
+                    model_stats.append(dict(visuals.stats, layerId=identifier, name=layer['name']))
+                    print('3D triangles: %(before)d -> %(after)d' % visuals.stats, flush=True)
                 if visuals and visuals.wants('shadows') and 'shadows' not in components:
                     print('WARNING: No shadow area for ' + layer['name'], flush=True)
                 path = 'layers/' + digest + '.geojson'
@@ -420,6 +424,7 @@ def build_package(job, output, processing):
                     archive.write(source_path, archive_path)
             archive.writestr('manifest.json', json_bytes(manifest))
             archive.writestr('export-report.json', json_bytes({
+                'modelSimplification': model_stats,
                 'exportedObjects': total, 'skippedObjectCount': len(manifest['skippedObjects']),
                 'skippedObjects': manifest['skippedObjects'], 'skippedLayers': manifest['skippedLayers'],
                 'fallbackObjectCount': len(fallback_objects), 'fallbackObjects': fallback_objects,

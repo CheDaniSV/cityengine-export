@@ -768,7 +768,13 @@ def run_export(status):
         elif not (ce.isStaticModelLayer(layer) or ce.isShapeLayer(layer) or ce.isGraphLayer(layer)):
             continue
         name = as_text(ce.getName(layer))
-        choices.append(dict(id=identifier, name=name, states=component_options(config, identifier, name)))
+        options = dict(percent=100, errorCm=5)
+        options.update(config.get('modelSimplification', {}))
+        overrides = config.get('layerSimplification', {})
+        options.update(overrides.get(name, {}))
+        options.update(overrides.get(identifier, {}))
+        choices.append(dict(id=identifier, name=name, states=component_options(config, identifier, name),
+                            simplification=options))
     if choices and config.get('showComponentDialog'):
         fd, path = tempfile.mkstemp(suffix='.json', dir=output_dir)
         os.close(fd)
@@ -785,7 +791,7 @@ def run_export(status):
             os.unlink(path)
     if config.get('showProgressDialog', config.get('showComponentDialog', True)):
         status.start(exe, env)
-    settings_by_id = dict((row['id'], row['states']) for row in choices)
+    settings_by_id = dict((row['id'], row) for row in choices)
     export_started = time.time()
     job['workers'] = config.get('workers', 0)
     job['processes'] = config.get('processes', 0)
@@ -811,7 +817,7 @@ def run_export(status):
             continue
         if layer_id not in settings_by_id:
             continue
-        states = settings_by_id[layer_id]
+        states = settings_by_id[layer_id]['states']
         if all(state == 'omit' for state in states.values()):
             if selected_by_layer is not None:
                 count += len(selected_by_layer[layer_id])
@@ -821,7 +827,8 @@ def run_export(status):
         metadata_started = time.time()
         objects = layer_objects(ce, layer, selected_by_layer, static_root_ids)
         entry = {'id': layer_id, 'name': as_text(ce.getName(layer)), 'visible': bool(ce.isVisible(layer)),
-                 'objects': [], 'components': states}
+                 'objects': [], 'components': states,
+                 'simplification': settings_by_id[layer_id]['simplification']}
         batches = {'shape': ([], []), 'model': ([], []), 'static': ([], [])}
         seen = set()
         progress('Reading metadata: 0 / %d layer objects' % len(objects))

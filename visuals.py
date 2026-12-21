@@ -369,6 +369,10 @@ class Visuals:
     def __init__(self, layer, crs, processing):
         self.processing = processing
         self.states = layer["components"]
+        self.stats = None
+        if self.wants("model3d"):
+            from model_simplification import options
+            self.percent, self.error_cm = options(layer)
         self.to_map = Transformer.from_crs(crs, 3857, always_xy=True)
         self.to_geo = Transformer.from_crs(3857, 4326, always_xy=True)
         self.groups = defaultdict(list)
@@ -454,7 +458,8 @@ class Visuals:
             data[:, 0] -= west
             data[:, 1] = north - data[:, 1]
             if self.wants("model3d"):
-                part = dict(count=len(data), color=color, owners=self.owners[(color, file)])
+                owners = self.owners[(color, file)]
+                part = dict(count=len(data), color=color, owners=owners)
                 if texture:
                     key = sha256(repr(texture.size).encode())
                     key.update(texture.tobytes())
@@ -464,9 +469,19 @@ class Visuals:
                         archive.writestr(path, raw)
                     part["texture"] = path
                 parts.append(part)
-                local = data.copy()
-                local[:, 2] = (local[:, 2] - base)*scale
-                binary.extend(local.astype("<f4").tobytes())
+                # Only the binary stream is reduced. 2D rendering below uses the original mesh.
+                from model_simplification import simplify
+                offset = 0
+                for run in owners:
+                    end = offset + run[0]
+                    local = data[offset:end].copy()
+                    local[:, 2] = (local[:, 2] - base)*scale
+                    if self.percent < 100:
+                        local = simplify(local, self.percent, self.error_cm * scale / 100, bool(file))
+                    run[0] = len(local)
+                    binary.extend(local.astype("<f4", copy=False).tobytes())
+                    offset = end
+                part["count"] = sum(run[0] for run in owners)
             if self.wants("render2d"):
                 surfaces.append((data.reshape(-1, 3, 5), color, np.asarray(texture) if texture else None))
         if self.wants("render2d"):
@@ -475,6 +490,9 @@ class Visuals:
                 result["render2d"] = render_tiles(archive, prefix, surfaces, west, north, self.processing)
             result["render2d"]["coordinates"] = [self.to_geo.transform(*p) for p in corners]
         if self.wants("model3d"):
+            self.stats = dict(percent=self.percent, errorCm=self.error_cm,
+                              before=sum(len(data) // 3 for _, data in groups),
+                              after=sum(part["count"] // 3 for part in parts))
             result["model3d"] = write_model(archive, prefix, binary, [lon, lat], parts)
             result["model3d"]["baseElevation"] = float(base)
         return result

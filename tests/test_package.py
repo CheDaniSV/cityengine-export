@@ -286,6 +286,65 @@ class PackageTests(unittest.TestCase):
                     if key == 'shadows':
                         self.assertGreater(shape(json.loads(archive.read(component['path']))).area, 0)
 
+    def test_textured_mesh_tolerance_and_border(self):
+        try:
+            from _vendor import almeshopt
+        except ImportError:
+            self.skipTest('Run install_meshoptimizer.cmd to test 3D simplification')
+        import numpy as np
+        from model_simplification import simplify
+        x, y = np.meshgrid(np.arange(20), np.arange(20))
+        z = .15 * np.random.default_rng(42).normal(size=x.shape)
+        vertices = np.stack([x, y, z, x/20, y/20], axis=-1).reshape(-1, 5).astype('f')
+        start = np.arange(400).reshape(20, 20)[:-1, :-1].ravel()
+        data = vertices[(start[:, None] + [0, 1, 20, 20, 1, 21]).ravel()]
+        strict = simplify(data, 25, .01, True)
+        loose = simplify(data, 25, 1, True)
+        self.assertLess(len(loose), len(strict))
+        border = vertices[((x == 0) | (x == 19) | (y == 0) | (y == 19)).ravel()]
+        self.assertTrue(set(map(tuple, border)) <= set(map(tuple, loose)) <= set(map(tuple, vertices)))
+
+    def test_model_reduction_preserves_other_components_and_owners(self):
+        try:
+            from _vendor import almeshopt
+        except ImportError:
+            self.skipTest('Run install_meshoptimizer.cmd to test 3D simplification')
+        rectangle = Polygon(self.polygon.exterior)
+        write_shp(self.root / 'reference.shp', rectangle)
+        obj = self.root / 'grid.obj'
+        lines = [f'v {500000+x*10} 10 {-5350000-y*10}' for y in range(11) for x in range(11)]
+        for y in range(10):
+            for x in range(10):
+                i = 1 + x + 11*y
+                lines.extend([f'f {i} {i+1} {i+11}', f'f {i+11} {i+1} {i+12}'])
+        obj.write_text('\n'.join(lines))
+        self.job['calibration'] = {'shp': str(self.root / 'reference.shp'), 'obj': [str(obj)]}
+        layer = self.job['layers'][0]
+        layer['components'] = dict.fromkeys(['model3d', 'render2d', 'geometry', 'shadows'], 'on')
+        layer['objects'][0].update(kind='model', obj=[str(obj)], shadowHeight=10)
+        layer['objects'].append(dict(layer['objects'][0], id='other'))
+
+        def build():
+            result = package.build(self.job, self.output)['layers'][0]
+            model = result['components']['model3d']
+            with zipfile.ZipFile(self.output) as archive:
+                others = {p: archive.read(p) for p in archive.namelist()
+                          if p.startswith(('visuals/', 'layers/')) and p != model['path']}
+                stats = json.loads(archive.read('export-report.json'))['modelSimplification'][0]
+                part = model['parts'][0]
+                self.assertEqual(len(archive.read(model['path'])), part['count'] * 20)
+                self.assertEqual(part['count'], stats['after'] * 3)
+                self.assertEqual(stats['before'], 400)
+                return others, part['owners']
+
+        original, owners = build()
+        self.assertEqual(owners, [[600, 0], [600, 1]])
+        layer['simplification'] = dict(percent=50, errorCm=5)
+        reduced, owners = build()
+        self.assertEqual(original, reduced)
+        self.assertEqual([i for count, i in owners], [0, 1])
+        self.assertTrue(all(0 < count < 600 and count % 3 == 0 for count, i in owners))
+
     def test_model_owners_share_material(self):
         rectangle = Polygon(self.polygon.exterior)
         write_shp(self.root / 'reference.shp', rectangle)

@@ -35,12 +35,14 @@ def choose(path):
     dialog.setWindowTitle("CityEngine · Экспорт слоёв")
     layout = qt.QVBoxLayout(dialog)
     layout.addWidget(qt.QLabel("«Показать» и «Скрыть» сохраняют данные в ZIP. «Исключить» убирает их из пакета."))
-    table = qt.QTableWidget(len(rows) + 1, 5)
+    layout.addWidget(qt.QLabel("3D: 100% — оригинал. Меньший процент задаёт цель; допуск может ограничить упрощение."))
+    table = qt.QTableWidget(len(rows) + 1, 7)
     layout.addWidget(table)
     table.verticalHeader().hide()
-    table.setHorizontalHeaderLabels(["Слой", "Геометрия", "Тени", "2D-рендер", "3D-модель"])
+    table.setHorizontalHeaderLabels(["Слой", "Геометрия", "Тени", "2D-рендер", "3D-модель",
+                                     "Оставить 3D", "Допуск, см"])
     table.setColumnWidth(0, 280)
-    for col in range(1, 5):
+    for col in range(1, 7):
         table.setColumnWidth(col, 128)
     table.setCellWidget(0, 0, qt.QLabel("  Все слои"))
     for i, row in enumerate(rows, 1):
@@ -67,6 +69,35 @@ def choose(path):
             else:
                 box.currentIndexChanged.connect(lambda index, c=col: apply_all(c, index))
             table.setCellWidget(i, col, box)
+    def set_all(col, value):
+        if value:
+            for i in range(1, len(rows) + 1):
+                table.cellWidget(i, col).setValue(value)
+            table.cellWidget(0, col).setValue(0)
+
+    for col, key, default, limit in [(5, "percent", 100, 100), (6, "errorCm", 5, 1000)]:
+        for i in range(len(rows) + 1):
+            spin = qt.QSpinBox()
+            spin.setRange(1 if i else 0, limit)
+            spin.setKeyboardTracking(False)
+            if col == 5:
+                spin.setSuffix("%")
+            if i:
+                spin.setValue(rows[i - 1].get("simplification", {}).get(key, default))
+            else:
+                spin.setSpecialValueText("Всем…")
+                spin.valueChanged.connect(lambda value, c=col: set_all(c, value))
+            table.setCellWidget(i, col, spin)
+
+    def enable_options(i):
+        active = table.cellWidget(i, 4).currentIndex() != STATES.index("omit")
+        table.cellWidget(i, 5).setEnabled(active)
+        table.cellWidget(i, 6).setEnabled(active and table.cellWidget(i, 5).value() < 100)
+
+    for i in range(1, len(rows) + 1):
+        table.cellWidget(i, 4).currentIndexChanged.connect(lambda _, r=i: enable_options(r))
+        table.cellWidget(i, 5).valueChanged.connect(lambda _, r=i: enable_options(r))
+        enable_options(i)
     note = qt.QLabel("Для большой сцены исключите ненужные модели. Размер ZIP на сайте ограничен 256 МБ.")
     layout.addWidget(note)
     actions = qt.QHBoxLayout()
@@ -81,6 +112,15 @@ def choose(path):
         for i, row in enumerate(rows, 1):
             for col, key in enumerate(KEYS, 1):
                 row["states"][key] = STATES[table.cellWidget(i, col).currentIndex()]
+            row["simplification"] = dict(percent=table.cellWidget(i, 5).value(),
+                                         errorCm=table.cellWidget(i, 6).value())
+            if row["states"]["model3d"] != "omit" and row["simplification"]["percent"] < 100:
+                from model_simplification import optimizer
+                try:
+                    optimizer()
+                except RuntimeError as error:
+                    note.setText(str(error))
+                    return
         if not any(value != "omit" for row in rows for value in row["states"].values()):
             note.setText("Выберите хотя бы один компонент для экспорта.")
             return
@@ -88,7 +128,7 @@ def choose(path):
 
     export.clicked.connect(save)
     export.setDefault(True)
-    dialog.resize(850, min(650, 200 + len(rows) * 32))
+    dialog.resize(1100, min(650, 230 + len(rows) * 32))
     path.write_text(json.dumps(rows if dialog.exec() else None), encoding="utf-8")
 
 

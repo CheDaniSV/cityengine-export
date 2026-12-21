@@ -3,6 +3,8 @@
   "showComponentDialog": true,
   "components": {"geometry": "on", "shadows": "on", "render2d": "hidden", "model3d": "hidden"},
   "layerComponents": {},
+  "modelSimplification": {"percent": 100, "errorCm": 5},
+  "layerSimplification": {},
   "geometryMode": "auto",
   "sourceCrs": null,
   "osgeoRoot": null,
