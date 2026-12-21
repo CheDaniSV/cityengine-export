@@ -263,10 +263,11 @@ def prepare_basemap(config, extra_files=None):
     return entry, path
 
 
-def build(job, output):
+def build(job, output, cancel_path=None):
     from processing import Processing
-    processing = Processing(job, output)
+    processing = Processing(job, output, cancel_path)
     try:
+        processing.check_cancel()
         manifest = build_package(job, output, processing)
     finally:
         processing.close()
@@ -358,6 +359,7 @@ def build_package(job, output, processing):
         warnings = list(job.get('attributeWarnings', []))
         with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
             for order, layer in enumerate(job['layers']):
+                processing.check_cancel()
                 first_entry = len(archive.infolist())
                 identifier = str(layer['id'])
                 if identifier in layer_ids:
@@ -468,13 +470,18 @@ def build_package(job, output, processing):
                 'skippedObjects': manifest['skippedObjects'], 'skippedLayers': manifest['skippedLayers'],
                 'fallbackObjectCount': len(fallback_objects), 'fallbackObjects': fallback_objects,
                 'repairedObjects': repaired_objects, 'attributeWarnings': warnings}))
+        processing.check_cancel()
         print('ZIP written. Checking archive integrity...', flush=True)
         with processing.measure('verify'), zipfile.ZipFile(temporary) as archive:
             log_sizes('TOTAL', component_sizes(archive.infolist()))
             if photo_cache or any('components' in layer for layer in manifest['layers']):
                 check_limits(archive, manifest, os.stat(temporary).st_size)
-            if archive.testzip() is not None:
-                raise ValueError('ZIP integrity check failed')
+            # Reading to EOF checks the CRC. Allow cancellation even in a large model chunk.
+            for entry in archive.infolist():
+                with archive.open(entry) as stream:
+                    while stream.read(1024 * 1024):
+                        processing.check_cancel()
+        processing.check_cancel()
         print('ZIP integrity OK. Saving final package...', flush=True)
         os.replace(temporary, output)
     finally:
@@ -561,7 +568,7 @@ def check_limits(archive, manifest, compressed_size):
 
     limit('ZIP', compressed_size, 512, mb)
     limit('После распаковки', sum(e.file_size for e in files), 1024, mb)
-    limit('Файлов', len(files), 4096)
+    limit('Файлов', len(files), 24576)
     limit('Слоёв', len(manifest['layers']), 128)
     limit('Манифест', archive.getinfo('manifest.json').file_size, 4, mb)
     pixels = 0
@@ -610,8 +617,13 @@ def main():
         return
     if not args.job or not args.output:
         parser.error('--job and --output are required')
-    with open(args.job, encoding='utf-8-sig') as source:
-        build(json.load(source), args.output)
+    from processing import BuildCancelled
+    try:
+        with open(args.job, encoding='utf-8-sig') as source:
+            build(json.load(source), args.output, Path(args.job).with_name('cancel.request'))
+    except BuildCancelled:
+        print('Export cancelled. Previous ZIP unchanged.', flush=True)
+        raise SystemExit(20)
 
 
 if __name__ == '__main__':

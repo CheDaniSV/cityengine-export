@@ -90,6 +90,25 @@ class PackageTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_cancel_during_zip_check_preserves_existing_output(self):
+        from processing import BuildCancelled
+        from unittest.mock import patch
+        marker = self.root / 'cancel.request'
+        self.output.write_bytes(b'previous')
+        original = zipfile.ZipExtFile.read
+
+        def cancel(stream, *args):
+            marker.touch()
+            return original(stream, *args)
+
+        with patch.object(zipfile.ZipExtFile, 'read', cancel), self.assertRaises(BuildCancelled):
+            package.build(self.job, self.output, marker)
+        self.assertEqual(self.output.read_bytes(), b'previous')
+        self.assertEqual(list(self.root.glob('citymap-*.tmp')), [])
+        marker.unlink()
+        package.build(self.job, self.output, marker)
+        self.assertTrue(zipfile.is_zipfile(self.output))
+
     def test_card_photos(self):
         from PIL import Image
         from export_cityengine import collect_attributes

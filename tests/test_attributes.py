@@ -8,6 +8,22 @@ from export_cityengine import as_text, json_value, collect_attributes, attribute
 
 
 class AttributeTests(unittest.TestCase):
+    def test_cancellation_scoped_to_one_export(self):
+        import tempfile
+        import shutil
+        from export_cityengine import ExportStatus, ExportCancelled
+        first, second = ExportStatus(), ExportStatus()
+        root = tempfile.mkdtemp()
+        try:
+            first.staging = root
+            with open(os.path.join(root, 'cancel.request'), 'w'):
+                pass
+            self.assertRaises(ExportCancelled, first.check)
+            second.check()
+            self.assertRaises(RuntimeError, first.cleanup)
+        finally:
+            shutil.rmtree(root)
+
     def test_automatic_and_legacy_selection(self):
         class CE(object):
             def getAttributeList(self, obj):

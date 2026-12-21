@@ -187,12 +187,32 @@ def runtime(config):
     return exe, env
 
 
+class ExportCancelled(Exception):
+    pass
+
+
 class ExportStatus(object):
     """Keep the UI responsive even while a blocking CityEngine export is running."""
     process = None
+    staging = None
+    keep = False
+
+    def check(self):
+        if self.staging and os.path.isfile(os.path.join(self.staging, 'cancel.request')):
+            raise ExportCancelled()
+
+    def cleanup(self):
+        if self.keep or not self.staging:
+            return
+        import shutil
+        resolved = os.path.normcase(canonical_path(self.staging))
+        if os.path.dirname(resolved) != os.path.normcase(canonical_path(os.path.join(ROOT, 'exports'))):
+            raise RuntimeError('Refusing to remove intermediate directory outside exports: ' + self.staging)
+        shutil.rmtree(self.staging)
 
     def start(self, exe, env):
-        self.process = subprocess.Popen([exe, '-u', os.path.join(ROOT, 'component_dialog.py'), '--progress'],
+        self.process = subprocess.Popen([exe, '-u', os.path.join(ROOT, 'component_dialog.py'), '--progress',
+                                         os.path.join(self.staging, 'cancel.request')],
                                         env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         if self.process.stdout.readline().strip() != b'ready':
             raise RuntimeError('Could not open the export progress window.')
@@ -246,9 +266,11 @@ def run_builder(exe, env, args, status, log):
             elif text.startswith('ZIP written.'):
                 status.send(u'Проверка целостности ZIP')
             elif text.startswith('ZIP integrity OK.'):
-                status.send(u'Сохранение проверенного ZIP')
+                status.send(u'Сохранение проверенного ZIP', 'saving')
     process.stdout.close()
     code = process.wait()
+    if code == 20 and status:
+        raise ExportCancelled()
     if code:
         message = u'Сборка остановлена (код {0}).\n{1}'.format(code, last[:900])
         if log:
@@ -589,7 +611,7 @@ def resolve_log_files(records, root, log_path):
 
 
 def export_batch(ce, settings_class, objects, items, directory, geometry, allow_shape_fallback=False,
-                 materials=False, timings=None):
+                 materials=False, timings=None, status=None):
     settings = obj_settings(settings_class, directory, geometry)
     if materials:
         settings.setIncludeMaterials(True)
@@ -602,7 +624,11 @@ def export_batch(ce, settings_class, objects, items, directory, geometry, allow_
     progress('CityEngine native export started: %d objects (%s). This call may take several minutes; '
              'the next message appears when CityEngine returns.' % (len(objects), geometry))
     started = time.time()
+    if status:
+        status.check()
     ce.export(objects, settings, False)
+    if status:
+        status.check()
     returned = time.time()
     progress('CityEngine native export returned after %.1f s; checking files' % (returned - started))
     skipped = []
@@ -624,7 +650,7 @@ def export_batch(ce, settings_class, objects, items, directory, geometry, allow_
         print('WARNING: %d models produced no OBJ; exporting their start shapes in one batch.' % len(retry_pairs))
         skipped.extend(export_batch(ce, settings_class, [p[0] for p in retry_pairs],
                                     [p[1] for p in retry_pairs], retry_directory, 'SHAPE_GEOMETRY',
-                                    materials=materials, timings=timings))
+                                    materials=materials, timings=timings, status=status))
         for obj, item in retry_pairs:
             if 'obj' in item:
                 item['kind'] = 'shape'
@@ -705,6 +731,15 @@ def run():
         if output:
             status.send(output, 'done')
         return output
+    except ExportCancelled:
+        message = u'Предыдущий ZIP не изменён.'
+        try:
+            status.cleanup()
+        except (OSError, IOError, RuntimeError) as error:
+            message += u' Не удалось удалить временные файлы: ' + as_text(error)
+        progress('Export cancelled. ' + message)
+        status.send(message, 'cancelled')
+        return None
     except BaseException as error:
         status.send(as_text(error), 'error')
         raise
@@ -791,6 +826,8 @@ def run_export(status):
                 return
         finally:
             os.unlink(path)
+    staging = status.staging = tempfile.mkdtemp(prefix='citymap-', dir=output_dir)
+    status.keep = config.get('keepIntermediate', False)
     if config.get('showProgressDialog', config.get('showComponentDialog', True)):
         status.start(exe, env)
     settings_by_id = dict((row['id'], row) for row in choices)
@@ -799,9 +836,9 @@ def run_export(status):
     job['processes'] = config.get('processes', 0)
     job['cityEngineStages'] = stages
     job['cache'] = config.get('cache', True)
-    staging = tempfile.mkdtemp(prefix='citymap-', dir=output_dir)
     progress('Intermediate files (kept on failure): ' + staging)
     status.send(u'Подготовка подложки')
+    status.check()
     job['basemap'] = export_terrain_basemap(ce, OBJExportModelSettings, config.get('basemap'), staging, crs)
     stages['terrainSeconds'] = round(time.time() - export_started, 3)
     calibration_object = None
@@ -809,6 +846,7 @@ def run_export(status):
     progress('Reading scene layer list...')
     progress('Scene contains %d layers' % len(layers))
     for layer_number, layer in enumerate(layers):
+        status.check()
         progress(u'Layer {0}/{1}: {2}; reading objects...'.format(
             layer_number + 1, len(layers), as_text(ce.getName(layer))))
         layer_id = object_id(ce, layer)
@@ -837,6 +875,8 @@ def run_export(status):
         progress('Reading metadata: 0 / %d layer objects' % len(objects))
         last_metadata_progress = time.time()
         for object_index, obj in enumerate(objects):
+            if object_index % 32 == 0:
+                status.check()
             object_number = object_index + 1
             if time.time() - last_metadata_progress >= 5:
                 progress('Reading metadata: %d / %d layer objects; %d collected in total' %
@@ -869,7 +909,7 @@ def run_export(status):
                                        'SHAPE_GEOMETRY' if kind == 'shape' else 'MODEL_GEOMETRY',
                                        allow_shape_fallback=config['geometryMode'] == 'auto' and kind == 'model',
                                        materials=states['render2d'] != 'omit' or states['model3d'] != 'omit',
-                                       timings=stages['batches'])
+                                       timings=stages['batches'], status=status)
                 for warning in skipped:
                     warning.update(layerId=layer_id, layerName=entry['name'])
                     print(u'WARNING: skipped object {0} ({1}): {2}'.format(
@@ -877,7 +917,9 @@ def run_export(status):
                 job['skippedObjects'].extend(skipped)
                 if states['shadows'] != 'omit':
                     height_started = time.time()
-                    for obj, item in zip(batch_objects, batch_items):
+                    for index, (obj, item) in enumerate(zip(batch_objects, batch_items)):
+                        if index % 32 == 0:
+                            status.check()
                         if item['kind'] == 'shape' and not item['attributes'].get('height'):
                             item['shadowHeight'] = shadow_height(ce, obj)
                     stages['shadowHeightSeconds'] += round(time.time() - height_started, 3)
@@ -897,6 +939,7 @@ def run_export(status):
                            (count, len(wanted)))
     if not job['layers']:
         raise RuntimeError('No exportable polygons remain. Previous ZIP is unchanged.')
+    status.check()
     calibration_started = time.time()
     if any('obj' in item for layer in job['layers'] for item in layer['objects']):
         # Compare native georeferenced SHP with zero-offset OBJ of the SAME start shape.
@@ -913,10 +956,12 @@ def run_export(status):
         status.send(u'Проверка географической привязки')
         progress('Exporting reference SHP for coordinate verification...')
         export_shp(ce, SHPExportShapeSettings, calibration_object, shp)
+        status.check()
         progress('Reference SHP ready. Exporting reference OBJ...')
         paths = export_obj(ce, OBJExportModelSettings, calibration_object, folder, 'SHAPE_GEOMETRY')
         progress('Reference exports ready')
         job['calibration'] = {'shp': shp, 'obj': paths}
+    status.check()
     job_path = os.path.join(staging, 'job.json')
     stages['calibrationSeconds'] = round(time.time() - calibration_started, 3)
     job['cityEngineSeconds'] = round(time.time() - export_started, 3)
@@ -926,17 +971,13 @@ def run_export(status):
     progress('Starting GeoJSON conversion and ZIP build: %d layers, %d objects' %
              (len(job['layers']), sum(len(layer['objects']) for layer in job['layers'])))
     status.send(u'Подготовка слоёв и сборка ZIP')
+    status.check()
     worker(exe, env, ['--job', job_path, '--output', output], status)
     # Only remove the exact directory created by this invocation, and only on success.
-    if not config.get('keepIntermediate', False):
-        status.send(u'Удаление временных файлов')
+    if not status.keep:
+        status.send(u'Удаление временных файлов', 'saving')
         progress('ZIP build complete. Removing intermediate files...')
-        import shutil
-        resolved_staging = os.path.normcase(canonical_path(staging))
-        resolved_output = os.path.normcase(canonical_path(output_dir))
-        if os.path.dirname(resolved_staging) != resolved_output:
-            raise RuntimeError('Refusing to remove intermediate directory outside exports: ' + staging)
-        shutil.rmtree(resolved_staging)
+        status.cleanup()
     progress('READY: ' + output)
     print('Unzip and open layers/*.geojson in QGIS to verify the real scene.')
     return output

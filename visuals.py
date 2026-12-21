@@ -305,10 +305,10 @@ def draw_tile(parts):
     return tile_png(image) if image.getbbox() else b""
 
 
-def render_tiles(archive, prefix, surfaces, west, north, processing, max_zoom, originals):
+def render_tiles(archive, prefix, surfaces, west, north, processing, max_zoom, originals, budget):
     # Each active worker owns one depth buffer; the ZIP has a single writer.
-    remaining = 4096 - len(archive.namelist())
-    zoom, size, origin, buckets = tile_index(surfaces, west, north, min(900, max(4, remaining // 3)), max_zoom)
+    remaining = 24576 - len(archive.namelist())
+    zoom, size, origin, buckets = tile_index(surfaces, west, north, min(budget, max(4, remaining // 2)), max_zoom)
     highest = zoom
     lowest = min(12, highest)
     paths = {}
@@ -364,6 +364,7 @@ def render_tiles(archive, prefix, surfaces, west, north, processing, max_zoom, o
         parents = {(x//2, y//2) for z, x, y in paths if z == zoom}
         zoom -= 1
         for x, y in sorted(parents):
+            processing.check_cancel()
             parent = Image.new("RGBA", (TILE, TILE))
             for i in range(2):
                 for j in range(2):
@@ -401,6 +402,7 @@ class Visuals:
         self.processing = processing
         self.states = layer["components"]
         self.max_zoom = layer.get("maxZoom2d", 21)
+        self.tile_budget = 12000 if layer.get("name") == "Street Network" else 900
         if type(self.max_zoom) is not int or not 1 <= self.max_zoom <= 21:
             raise ValueError("maxZoom2d must be an integer from 1 to 21")
         self.stats = None
@@ -484,6 +486,7 @@ class Visuals:
         surfaces = []
         result, parts, binary = {}, [], bytearray()
         for (color, file), data in groups:
+            self.processing.check_cancel()
             texture = None
             if file:
                 with Image.open(file) as original:
@@ -523,7 +526,7 @@ class Visuals:
             with self.processing.measure("tiles"):
                 with TemporaryFile() as originals:
                     result["render2d"] = render_tiles(archive, prefix, surfaces, west, north,
-                                                      self.processing, self.max_zoom, originals)
+                                                      self.processing, self.max_zoom, originals, self.tile_budget)
             result["render2d"]["coordinates"] = [self.to_geo.transform(*p) for p in corners]
         if self.wants("model3d"):
             self.stats = dict(percent=self.percent, errorCm=self.error_cm,

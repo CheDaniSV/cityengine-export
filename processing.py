@@ -18,8 +18,13 @@ import PIL
 import shapely
 
 
+class BuildCancelled(Exception):
+    pass
+
+
 class Processing:
-    def __init__(self, job, output):
+    def __init__(self, job, output, cancel_path=None):
+        self.cancel_path = cancel_path
         self.started = perf_counter()
         self.output = Path(output)
         self.workers = max(1, min(8, int(job.get('workers') or min(4, os.cpu_count() or 1))))
@@ -63,16 +68,24 @@ class Processing:
             with self.lock:
                 self.times[name] += perf_counter() - start
 
+    def check_cancel(self):
+        if self.cancel_path and self.cancel_path.is_file():
+            raise BuildCancelled()
+
     def ordered(self, fn, values):
         if self.workers == 1:
-            yield from map(fn, values)
+            for value in values:
+                self.check_cancel()
+                yield fn(value)
             return
         pending = deque()
         for value in values:
+            self.check_cancel()
             pending.append(self.pool.submit(fn, value))
             if len(pending) >= self.workers * 2:
                 yield pending.popleft().result()
         while pending:
+            self.check_cancel()
             yield pending.popleft().result()
 
     def render(self, draw, parts):

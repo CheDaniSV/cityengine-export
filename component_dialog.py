@@ -136,7 +136,7 @@ def choose(path):
     path.write_text(json.dumps(rows if dialog.exec() else None), encoding="utf-8")
 
 
-def show_progress(stream):
+def show_progress(stream, cancel_path):
     from queue import SimpleQueue, Empty
     from threading import Thread
     from time import monotonic
@@ -159,7 +159,7 @@ def show_progress(stream):
             except ValueError:
                 break
             events.put((state, message))
-            if state in ("done", "error"):
+            if state in ("done", "error", "cancelled"):
                 return
         events.put(("error", "Связь с CityEngine прервалась."))
 
@@ -205,6 +205,21 @@ def show_progress(stream):
     layout.addLayout(actions)
     actions.addWidget(elapsed)
     actions.addStretch()
+    cancel = qt.QPushButton("Отменить экспорт")
+    actions.addWidget(cancel)
+
+    def request_cancel():
+        try:
+            cancel_path.touch()
+        except OSError as error:
+            detail.setText(f"Не удалось отправить запрос отмены: {error}")
+        else:
+            cancel.setEnabled(False)
+            heading.setText("Отмена экспорта…")
+            detail.setText("Дождитесь завершения текущей операции CityEngine или сборщика.")
+        window.adjustSize()
+
+    cancel.clicked.connect(request_cancel)
     folder = qt.QPushButton("Открыть папку")
     close = qt.QPushButton("Закрыть")
     close.clicked.connect(window.close)
@@ -221,15 +236,23 @@ def show_progress(stream):
         try:
             while True:
                 state, message = events.get_nowait()
-                if state == "working":
+                if state == "saving":
+                    cancel.hide()
+                    heading.setText("Завершение экспорта")
+                if state in ("working", "saving"):
                     stage.setText(message)
                     window.adjustSize()
                     continue
                 timer.stop()
                 window.finished = True
+                cancel.hide()
                 bar.hide()
                 close.show()
-                if state == "done" and Path(message).is_file():
+                if state == "cancelled":
+                    heading.setText("Экспорт отменён")
+                    stage.setText(message)
+                    detail.hide()
+                elif state == "done" and Path(message).is_file():
                     path = Path(message)
                     heading.setText("Экспорт завершён")
                     heading.setStyleSheet("color: #087e72")
@@ -270,5 +293,5 @@ def show_progress(stream):
     app.exec()
 
 
-if __name__ == "__main__" and sys.argv[1:] == ["--progress"]:
-    show_progress(sys.stdin)
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--progress":
+    show_progress(sys.stdin, Path(sys.argv[2]))
