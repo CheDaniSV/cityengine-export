@@ -15,6 +15,16 @@ from shapely import transform
 
 
 class WebsiteLimits(unittest.TestCase):
+    def test_component_sizes_count_chunks_and_distinguish_tiles_from_textures(self):
+        from io import BytesIO
+        with zipfile.ZipFile(BytesIO(), 'w') as archive:
+            for path in ('visuals/a.bin', 'visuals/a_1.bin', 'visuals/a-12-123-456.png',
+                         'visuals/b.png', 'photos/c.jpg', 'basemap/terrain.png', 'manifest.json'):
+                archive.writestr(path, b'xyz')
+            sizes = package.component_sizes(archive.infolist())
+            self.assertEqual(set(sizes), {'model3d', 'render2d', 'textures', 'photos', 'basemap', 'metadata'})
+            self.assertEqual(sizes['model3d'], dict(files=2, compressedBytes=6, bytes=6))
+
     def test_size_error_names_limit(self):
         from io import BytesIO
         with zipfile.ZipFile(BytesIO(), 'w') as archive:
@@ -330,7 +340,13 @@ class PackageTests(unittest.TestCase):
             with zipfile.ZipFile(self.output) as archive:
                 others = {p: archive.read(p) for p in archive.namelist()
                           if p.startswith(('visuals/', 'layers/')) and p != model['path']}
-                stats = json.loads(archive.read('export-report.json'))['modelSimplification'][0]
+                report = json.loads(archive.read('export-report.json'))
+                stats = report['modelSimplification'][0]
+                sizes = report['layerSizes'][0]['components']
+                self.assertEqual(set(sizes), {'model3d', 'geojson', 'render2d', 'shadows'})
+                info = archive.getinfo(model['path'])
+                self.assertEqual(sizes['model3d'], dict(files=1, bytes=info.file_size,
+                                                         compressedBytes=info.compress_size))
                 part = model['parts'][0]
                 self.assertEqual(len(archive.read(model['path'])), part['count'] * 20)
                 self.assertEqual(part['count'], stats['after'] * 3)

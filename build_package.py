@@ -274,6 +274,39 @@ def build(job, output):
     return manifest
 
 
+def component_sizes(entries):
+    """Count payload bytes once, attributing shared files to their first layer."""
+    sizes = {}
+    for entry in entries:
+        path = entry.filename
+        if path.startswith('layers/'):
+            key = 'geojson'
+        elif path.startswith('photos/'):
+            key = 'photos'
+        elif path.startswith('basemap/'):
+            key = 'basemap'
+        elif path.endswith('.bin'):
+            key = 'model3d'
+        elif path.endswith('.geojson'):
+            key = 'shadows'
+        elif path.startswith('visuals/'):
+            key = 'render2d' if '-' in path else 'textures'
+        else:
+            key = 'metadata'
+        row = sizes.setdefault(key, dict(files=0, compressedBytes=0, bytes=0))
+        row['files'] += 1
+        row['compressedBytes'] += entry.compress_size
+        row['bytes'] += entry.file_size
+    return sizes
+
+
+def log_sizes(name, sizes):
+    mib = 1024**2
+    detail = ', '.join(f"{key} {row['compressedBytes']/mib:.2f}/{row['bytes']/mib:.2f}"
+                       for key, row in sizes.items())
+    print(f'Size MiB (ZIP/unpacked) {name}: {detail}', flush=True)
+
+
 def build_package(job, output, processing):
     print('Preparing GeoJSON and ZIP: checking CRS and input metadata...', flush=True)
     crs = CRS.from_user_input(job['sourceCrs'])
@@ -315,6 +348,7 @@ def build_package(job, output, processing):
     bounds = []
     layer_ids = set()
     model_stats = []
+    layer_sizes = []
     total = 0
     repaired_objects = []
     handle, temporary = tempfile.mkstemp(prefix='citymap-', suffix='.tmp', dir=output.parent)
@@ -324,6 +358,7 @@ def build_package(job, output, processing):
         warnings = list(job.get('attributeWarnings', []))
         with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
             for order, layer in enumerate(job['layers']):
+                first_entry = len(archive.infolist())
                 identifier = str(layer['id'])
                 if identifier in layer_ids:
                     raise ValueError('Duplicate layer ID: ' + identifier)
@@ -406,6 +441,9 @@ def build_package(job, output, processing):
                 if components:
                     manifest['layers'][-1]['components'] = components
                 total += len(features)
+                sizes = component_sizes(archive.infolist()[first_entry:])
+                layer_sizes.append(dict(layerId=identifier, name=layer['name'], components=sizes))
+                log_sizes(layer['name'], sizes)
                 print('Built layer: %s (%d objects)' % (layer['name'], len(features)), flush=True)
             if not bounds:
                 raise ValueError('No valid polygons')
@@ -424,6 +462,7 @@ def build_package(job, output, processing):
                     archive.write(source_path, archive_path)
             archive.writestr('manifest.json', json_bytes(manifest))
             archive.writestr('export-report.json', json_bytes({
+                'layerSizes': layer_sizes,
                 'modelSimplification': model_stats,
                 'exportedObjects': total, 'skippedObjectCount': len(manifest['skippedObjects']),
                 'skippedObjects': manifest['skippedObjects'], 'skippedLayers': manifest['skippedLayers'],
@@ -431,6 +470,7 @@ def build_package(job, output, processing):
                 'repairedObjects': repaired_objects, 'attributeWarnings': warnings}))
         print('ZIP written. Checking archive integrity...', flush=True)
         with processing.measure('verify'), zipfile.ZipFile(temporary) as archive:
+            log_sizes('TOTAL', component_sizes(archive.infolist()))
             if photo_cache or any('components' in layer for layer in manifest['layers']):
                 check_limits(archive, manifest, os.stat(temporary).st_size)
             if archive.testzip() is not None:
