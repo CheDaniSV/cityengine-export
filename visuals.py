@@ -75,7 +75,13 @@ def projected_shadow(vertices, footprint, height):
         triangles = xy.reshape(-1, 3, 2)
         areas = np.linalg.det(triangles[:, 1:] - triangles[:, :1])
         pieces = polygons(triangles[abs(areas) > 1e-10])
-    return union_all(pieces, grid_size=.005).difference(footprint)
+    try:
+        return union_all(pieces, grid_size=.005).difference(footprint)
+    except GEOSException as error:
+        # Snap rounding can detach a hole from its shell. Retry the original
+        # triangles at floating precision; never silently drop a shadow.
+        print("Retrying shadow without the 5 mm grid:", error, flush=True)
+        return union_all(pieces).difference(footprint)
 
 
 def png(image):

@@ -13,6 +13,25 @@ from shapely import box, union_all
 
 
 class ProcessingTests(unittest.TestCase):
+    def test_projected_shadow_retries_original_triangles_after_grid_error(self):
+        from shapely.errors import GEOSException
+        from visuals import projected_shadow
+        vertices = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 4.]])
+        footprint = box(0, 0, 1, 1)
+
+        def overlay(pieces, **kwargs):
+            if kwargs.get('grid_size') == .005:
+                raise GEOSException('TopologyException: unable to assign free hole to a shell')
+            return union_all(pieces)
+
+        with patch('visuals.union_all', side_effect=overlay) as merge:
+            shadow = projected_shadow(vertices, footprint, None)
+        self.assertEqual(merge.call_count, 2)
+        self.assertIs(merge.call_args_list[0].args[0], merge.call_args_list[1].args[0])
+        self.assertTrue(shadow.is_valid)
+        self.assertGreater(shadow.area, 0)
+        self.assertEqual(shadow.intersection(footprint).area, 0)
+
     def test_collapsed_shadow_after_reprojection(self):
         from shapely import Polygon, MultiPolygon
         square = box(135, 48, 135.001, 48.001)
