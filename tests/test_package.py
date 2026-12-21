@@ -29,8 +29,9 @@ class WebsiteLimits(unittest.TestCase):
         from io import BytesIO
         with zipfile.ZipFile(BytesIO(), 'w') as archive:
             archive.writestr('manifest.json', '{}')
-            with self.assertRaisesRegex(ValueError, 'ZIP.*257.00.*256'):
-                package.check_limits(archive, {'layers': []}, 257*1024**2)
+            package.check_limits(archive, {'layers': []}, 512*1024**2)
+            with self.assertRaisesRegex(ValueError, 'ZIP.*513.00.*512'):
+                package.check_limits(archive, {'layers': []}, 513*1024**2)
 
     def test_model_file_boundaries(self):
         from visuals import write_model
@@ -240,6 +241,9 @@ class PackageTests(unittest.TestCase):
             return manifest, files
 
         expected = run(1, False)
+        texture_path = expected[0]['layers'][0]['components']['model3d']['parts'][0]['texture']
+        self.assertTrue(texture_path.endswith('.webp'))
+        self.assertEqual(expected[1][texture_path][8:12], b'WEBP')
         self.assertEqual(expected, run())
         with patch('build_package.union_triangles', wraps=package.union_triangles) as project, \
                 patch('visuals.projected_shadow', side_effect=AssertionError), \
@@ -271,6 +275,7 @@ class PackageTests(unittest.TestCase):
         layer = self.job['layers'][0]
         layer['objects'][0].update(kind='model', obj=[str(obj)])
         keys = ['geometry', 'shadows', 'render2d', 'model3d']
+        layer['maxZoom2d'] = 19
         for key in keys:
             with self.subTest(key=key):
                 layer['components'] = {k: 'hidden' if k == key else 'omit' for k in keys}
@@ -289,10 +294,11 @@ class PackageTests(unittest.TestCase):
                         self.assertEqual(component['parts'][0]['owners'], [[12, 0]])
                         self.assertEqual(len(archive.read(component['path'])), 12 * 20)
                     if key == 'render2d':
-                        self.assertEqual(component['maxZoom'], 21)
+                        self.assertEqual(component['maxZoom'], 19)
                         self.assertGreater(len(assets), 1)
                         self.assertTrue(all(path.startswith(component['tiles'] + '-') for path in assets))
-                        self.assertTrue(all(archive.read(path).startswith(b'\x89PNG') for path in assets))
+                        self.assertTrue(all(path.endswith('.webp') and archive.read(path)[8:12] == b'WEBP'
+                                            for path in assets))
                     if key == 'shadows':
                         self.assertGreater(shape(json.loads(archive.read(component['path']))).area, 0)
 

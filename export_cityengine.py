@@ -773,8 +773,10 @@ def run_export(status):
         overrides = config.get('layerSimplification', {})
         options.update(overrides.get(name, {}))
         options.update(overrides.get(identifier, {}))
+        zooms = config.get('layerMaxZoom2d', {})
+        zoom = zooms.get(identifier, zooms.get(name, config.get('maxZoom2d', 20)))
         choices.append(dict(id=identifier, name=name, states=component_options(config, identifier, name),
-                            simplification=options))
+                            simplification=options, maxZoom2d=zoom))
     if choices and config.get('showComponentDialog'):
         fd, path = tempfile.mkstemp(suffix='.json', dir=output_dir)
         os.close(fd)
@@ -828,6 +830,7 @@ def run_export(status):
         objects = layer_objects(ce, layer, selected_by_layer, static_root_ids)
         entry = {'id': layer_id, 'name': as_text(ce.getName(layer)), 'visible': bool(ce.isVisible(layer)),
                  'objects': [], 'components': states,
+                 'maxZoom2d': settings_by_id[layer_id]['maxZoom2d'],
                  'simplification': settings_by_id[layer_id]['simplification']}
         batches = {'shape': ([], []), 'model': ([], []), 'static': ([], [])}
         seen = set()

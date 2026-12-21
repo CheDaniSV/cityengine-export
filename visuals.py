@@ -3,6 +3,8 @@ from collections import defaultdict
 from hashlib import sha256
 from io import BytesIO
 import math
+from tempfile import TemporaryFile
+from osgeo import gdal
 
 import numpy as np
 from PIL import Image, ImageChops
@@ -88,6 +90,25 @@ def png(image):
     stream = BytesIO()
     image.save(stream, format="PNG")
     return stream.getvalue()
+
+
+def webp(image):
+    # QGIS ships GDAL with WebP even when its Pillow build lacks that codec.
+    rgba = np.asarray(image.convert("RGBA"))
+    source = gdal.GetDriverByName("MEM").Create("", image.width, image.height, 4)
+    source.WriteArray(rgba.transpose(2, 0, 1))
+    driver = gdal.GetDriverByName("WEBP")
+    if not driver:
+        raise RuntimeError("GDAL WebP driver required")
+    path = f"/vsimem/citymap-{id(source)}.webp"
+    try:
+        result = driver.CreateCopy(path, source, options=["QUALITY=85"])
+        if result is None:
+            raise RuntimeError("WebP encoding failed")
+        result = None
+        return bytes(gdal.VSIGetMemFileBuffer_unsafe(path))
+    finally:
+        gdal.Unlink(path)
 
 
 def polygons_only(geometry):
@@ -240,11 +261,11 @@ def tile_png(image):
     return min(raw, png(indexed), key=len)
 
 
-def tile_index(surfaces, west, north, limit):
+def tile_index(surfaces, west, north, limit, max_zoom):
     """Bucket triangles, not whole layers. Avoid allocating pixels for empty city blocks."""
     origin = np.array([WORLD / 2 + west, WORLD / 2 - north])
     bounds = [(tri[:, :, :2].min(1), tri[:, :, :2].max(1)) for tri, _, _ in surfaces]
-    for zoom in range(21, -1, -1):
+    for zoom in range(max_zoom, -1, -1):
         size = WORLD / (1 << zoom)
         buckets = defaultdict(lambda: defaultdict(list))
         for group, (lo, hi) in enumerate(bounds):
@@ -284,10 +305,10 @@ def draw_tile(parts):
     return tile_png(image) if image.getbbox() else b""
 
 
-def render_tiles(archive, prefix, surfaces, west, north, processing):
+def render_tiles(archive, prefix, surfaces, west, north, processing, max_zoom, originals):
     # Each active worker owns one depth buffer; the ZIP has a single writer.
     remaining = 4096 - len(archive.namelist())
-    zoom, size, origin, buckets = tile_index(surfaces, west, north, min(900, max(4, remaining // 3)))
+    zoom, size, origin, buckets = tile_index(surfaces, west, north, min(900, max(4, remaining // 3)), max_zoom)
     highest = zoom
     lowest = min(12, highest)
     paths = {}
@@ -295,9 +316,12 @@ def render_tiles(archive, prefix, surfaces, west, north, processing):
     def store(x, y, raw):
         if not raw:
             return
-        path = f"{prefix}-{zoom}-{x}-{y}.png"
-        archive.writestr(path, raw, compress_type=0)
-        paths[zoom, x, y] = path
+        path = f"{prefix}-{zoom}-{x}-{y}.webp"
+        with Image.open(BytesIO(raw)) as image:
+            archive.writestr(path, webp(image), compress_type=0)
+        originals.seek(0, 2)
+        paths[zoom, x, y] = originals.tell(), len(raw)
+        originals.write(raw)
 
     textures = []
     for _, _, texture in surfaces:
@@ -335,7 +359,7 @@ def render_tiles(archive, prefix, surfaces, west, north, processing):
     processing.release_textures()
     if not paths:
         raise ValueError("Empty 2D render: " + prefix)
-    # Read previously compressed tiles back one at a time instead of retaining a full mosaic.
+    # Build lower levels from lossless tiles, avoiding repeated WebP compression.
     while zoom > lowest:
         parents = {(x//2, y//2) for z, x, y in paths if z == zoom}
         zoom -= 1
@@ -345,7 +369,8 @@ def render_tiles(archive, prefix, surfaces, west, north, processing):
                 for j in range(2):
                     child = paths.get((zoom+1, 2*x+i, 2*y+j))
                     if child:
-                        with Image.open(BytesIO(archive.read(child))) as image:
+                        originals.seek(child[0])
+                        with Image.open(BytesIO(originals.read(child[1]))) as image:
                             half = TILE//2
                             rgba = image.convert("RGBA")
                             parent.paste(rgba.resize((half, half), Image.Resampling.BOX), (i*half, j*half))
@@ -375,6 +400,9 @@ class Visuals:
     def __init__(self, layer, crs, processing):
         self.processing = processing
         self.states = layer["components"]
+        self.max_zoom = layer.get("maxZoom2d", 21)
+        if type(self.max_zoom) is not int or not 1 <= self.max_zoom <= 21:
+            raise ValueError("maxZoom2d must be an integer from 1 to 21")
         self.stats = None
         if self.wants("model3d"):
             from model_simplification import options
@@ -469,10 +497,10 @@ class Visuals:
                 if texture:
                     key = sha256(repr(texture.size).encode())
                     key.update(texture.tobytes())
-                    raw = self.processing.cached("texture", key.digest(), lambda: png(texture))
-                    path = "visuals/" + sha256(raw).hexdigest() + ".png"
+                    raw = self.processing.cached("webp85", key.digest(), lambda: webp(texture))
+                    path = "visuals/" + sha256(raw).hexdigest() + ".webp"
                     if path not in archive.namelist():
-                        archive.writestr(path, raw)
+                        archive.writestr(path, raw, compress_type=0)
                     part["texture"] = path
                 parts.append(part)
                 # Only the binary stream is reduced. 2D rendering below uses the original mesh.
@@ -493,7 +521,9 @@ class Visuals:
         if self.wants("render2d"):
             corners = [(west, north), (east, north), (east, south), (west, south)]
             with self.processing.measure("tiles"):
-                result["render2d"] = render_tiles(archive, prefix, surfaces, west, north, self.processing)
+                with TemporaryFile() as originals:
+                    result["render2d"] = render_tiles(archive, prefix, surfaces, west, north,
+                                                      self.processing, self.max_zoom, originals)
             result["render2d"]["coordinates"] = [self.to_geo.transform(*p) for p in corners]
         if self.wants("model3d"):
             self.stats = dict(percent=self.percent, errorCm=self.error_cm,

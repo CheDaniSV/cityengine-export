@@ -3,6 +3,8 @@
   "showComponentDialog": true,
   "components": {"geometry": "on", "shadows": "on", "render2d": "hidden", "model3d": "hidden"},
   "layerComponents": {},
+  "maxZoom2d": 20,
+  "layerMaxZoom2d": {},
   "modelSimplification": {"percent": 100, "errorCm": 5},
   "layerSimplification": {},
   "geometryMode": "auto",

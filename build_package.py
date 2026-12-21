@@ -21,7 +21,7 @@ if os.name == 'nt' and hasattr(os, 'add_dll_directory'):
     _dll_handle = os.add_dll_directory(str(Path(sys.executable).parent))
 
 import numpy as np
-from osgeo import ogr
+from osgeo import ogr, gdal
 from PIL import Image, ImageOps
 from pyproj import CRS, Transformer
 from shapely import make_valid, polygons, union_all, transform, segmentize, from_wkb
@@ -559,8 +559,8 @@ def check_limits(archive, manifest, compressed_size):
             value = str(actual) if unit == 1 else f'{actual / unit:.2f} МиБ'
             errors.append(f'{label} — {value} (лимит {maximum})')
 
-    limit('ZIP', compressed_size, 256, mb)
-    limit('После распаковки', sum(e.file_size for e in files), 512, mb)
+    limit('ZIP', compressed_size, 512, mb)
+    limit('После распаковки', sum(e.file_size for e in files), 1024, mb)
     limit('Файлов', len(files), 4096)
     limit('Слоёв', len(manifest['layers']), 128)
     limit('Манифест', archive.getinfo('manifest.json').file_size, 4, mb)
@@ -571,14 +571,19 @@ def check_limits(archive, manifest, compressed_size):
     for entry in files:
         path = entry.filename
         maximum = 64 if path.endswith('.geojson') or path.startswith('basemap/') else 128
-        if path.startswith('visuals/') and path.endswith('.png'):
+        if path.startswith('visuals/') and path.endswith(('.png', '.webp')):
             if '-' in path:
                 maximum = 2
             else:
                 maximum = 32
-                with archive.open(entry) as source:
-                    header = source.read(24)
-                    pixels += int.from_bytes(header[16:20], 'big') * int.from_bytes(header[20:24], 'big')
+                name = f'/vsimem/citymap-{id(entry)}{Path(path).suffix}'
+                gdal.FileFromMemBuffer(name, archive.read(entry))
+                try:
+                    image = gdal.Open(name)
+                    pixels += image.RasterXSize * image.RasterYSize
+                    image = None
+                finally:
+                    gdal.Unlink(name)
         limit(path, entry.file_size, maximum, mb)
     limit('Пикселей текстур', pixels, 128 * mb)
     if errors:
