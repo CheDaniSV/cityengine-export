@@ -179,6 +179,26 @@ def read_cards(ce, layers):
     return cards, [layer for layer in layers if layer is not masters[0]]
 
 
+def force_3d(value):
+    return value == 1 or (isinstance(value, string_types) and value.strip().lower() in ('true', '1'))
+
+
+def graph_3d_shapes(ce, layer, status=None):
+    """Graph attributes are not inherited by the generated start shapes."""
+    marked = set()
+    if ce.isGraphLayer(layer):
+        for predicate in (ce.isGraphSegment, ce.isGraphNode):
+            for index, parent in enumerate(ce.getObjectsFrom(layer, predicate)):
+                if status and index % 32 == 0:
+                    status.check()
+                if 'always_3d' not in ce.getAttributeList(parent):
+                    continue
+                if force_3d(json_value(ce.getAttribute(parent, 'always_3d'))):
+                    for shape in ce.getObjectsFrom(parent, ce.isShape):
+                        marked.add(object_id(ce, shape))
+    return marked
+
+
 def collect_attributes(ce, obj, names, item, layer_id, warnings):
     available = set(as_text(name) for name in ce.getAttributeList(obj))
     photos = sorted((key for key in available if re.match(r'^image_[1-9][0-9]*$', key)),
@@ -199,8 +219,7 @@ def collect_attributes(ce, obj, names, item, layer_id, warnings):
             converted = json_value(value)
             json.dumps(converted, ensure_ascii=False, allow_nan=False)
             if name == 'always_3d':
-                if converted == 1 or (isinstance(converted, string_types) and
-                                      converted.strip().lower() in ('true', '1')):
+                if force_3d(converted):
                     item['always3d'] = True
             elif name in photos:
                 if converted is not None and converted != '':
@@ -951,6 +970,7 @@ def run_export(status):
         status.send(u'Экспорт слоя «{0}»'.format(as_text(ce.getName(layer))))
         metadata_started = time.time()
         objects = layer_objects(ce, layer, selected_by_layer, static_root_ids)
+        marked = graph_3d_shapes(ce, layer, status) if objects else set()
         entry = {'id': layer_id, 'name': as_text(ce.getName(layer)), 'visible': bool(ce.isVisible(layer)),
                  'objects': [], 'components': states,
                  'maxZoom2d': settings_by_id[layer_id]['maxZoom2d'],
@@ -975,6 +995,8 @@ def run_export(status):
             mode = config['geometryMode']
             item = {'id': oid, 'name': as_text(ce.getName(obj)), 'attributes': {}}
             collect_attributes(ce, obj, attribute_names, item, layer_id, job['attributeWarnings'])
+            if oid in marked:
+                item['always3d'] = True
             if item.get('always3d') and mode == 'shapes':
                 mode = 'auto'
             kind, batch_kind = geometry_and_batch(ce, obj, mode, oid in static_root_ids)

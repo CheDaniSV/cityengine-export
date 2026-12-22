@@ -8,6 +8,27 @@ from export_cityengine import as_text, json_value, collect_attributes, attribute
 
 
 class AttributeTests(unittest.TestCase):
+    def test_graph_3d_uses_actual_children_and_preserves_selection(self):
+        from export_cityengine import graph_3d_shapes, split_3d_layer
+        class CE(object):
+            isGraphSegment, isGraphNode, isShape = 'segment', 'node', 'shape'
+            def isGraphLayer(self, layer): return layer == 'roads'
+            def getObjectsFrom(self, parent, predicate):
+                return {('roads','segment'): ['bridge','road'], ('roads','node'): ['node'],
+                        ('bridge','shape'): ['lane:0','side:a'], ('node','shape'): ['junction:2']}[parent,predicate]
+            def getAttributeList(self, obj): return ['always_3d']
+            def getAttribute(self, obj, key): return 0 if obj == 'road' else 1
+            def getOID(self, obj): return obj
+        self.assertEqual(graph_3d_shapes(CE(), 'houses'), set())
+        marked = graph_3d_shapes(CE(), 'roads')
+        self.assertEqual(marked, set(['lane:0','side:a','junction:2']))
+        selected = [dict(id=oid, always3d=oid in marked) for oid in ['lane:0','road:0']]
+        roads, bridge = split_3d_layer(dict(id='r', name='Roads', objects=selected,
+                                            components=dict(model3d='omit', render2d='on')))
+        self.assertEqual(roads['objects'], selected[1:])
+        self.assertEqual(bridge['objects'], selected[:1])
+        self.assertEqual(bridge['components'], dict(model3d='on',render2d='omit'))
+
     def test_always_3d_is_private_and_independent_of_allowlist(self):
         class CE(object):
             def getAttributeList(self, obj): return ['always_3d', 'card_id']
