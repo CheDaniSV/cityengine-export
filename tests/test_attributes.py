@@ -8,6 +8,17 @@ from export_cityengine import as_text, json_value, collect_attributes, attribute
 
 
 class AttributeTests(unittest.TestCase):
+    def test_always_3d_is_private_and_independent_of_allowlist(self):
+        class CE(object):
+            def getAttributeList(self, obj): return ['always_3d', 'card_id']
+            def getAttribute(self, obj, key): return obj if key == 'always_3d' else 'C-1'
+        for names in (None, [], ['always_3d']):
+            for value in (True, 1, 1.0, ' TRUE ', '1', False, 0, 'false', '0', ''):
+                item = {'id': 'bridge', 'name': 'Bridge', 'attributes': {}}
+                collect_attributes(CE(), value, names, item, 'roads', [])
+                self.assertEqual(item['attributes'], {'card_id': 'C-1'})
+                self.assertEqual(item.get('always3d', False), value in (True, ' TRUE ', '1'))
+
     def test_card_audit_reads_stage_and_center_without_models(self):
         import card_audit
         import export_cityengine

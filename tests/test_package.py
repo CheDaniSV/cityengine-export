@@ -344,6 +344,35 @@ class PackageTests(unittest.TestCase):
             run()
         self.assertEqual(previous, self.output.read_bytes())
 
+    def test_bridge_separate_from_raster_roads(self):
+        from export_cityengine import split_3d_layer
+        rectangle = Polygon(self.polygon.exterior)
+        write_shp(self.root / 'reference.shp', rectangle)
+        obj = self.root / 'geometry.obj'
+        write_obj(obj, rectangle)
+        self.job['calibration'] = {'shp': str(self.root / 'reference.shp'), 'obj': [str(obj)]}
+        layer = self.job['layers'][0]
+        layer.update(name='Street Network', maxZoom2d=19, visible=True,
+                     components=dict(geometry='omit', shadows='omit', model3d='omit', render2d='on'))
+        road = layer['objects'][0]
+        road.update(kind='model', obj=[str(obj)])
+        self.assertEqual(split_3d_layer(layer), [layer])
+        bridge = dict(road, id='bridge', always3d=True)
+        layer['objects'].append(bridge)
+        self.job['layers'] = split_3d_layer(layer)
+        roads, models = package.build(self.job, self.output)['layers']
+        self.assertEqual(list(roads['components']), ['render2d'])
+        self.assertEqual(list(models['components']), ['model3d'])
+        self.assertTrue(models['components']['model3d']['visible'])
+        self.assertEqual(models['components']['model3d']['parts'][0]['owners'], [[12, 0]])
+        with zipfile.ZipFile(self.output) as archive:
+            for result, oid in [(roads, 'obj-1'), (models, 'bridge')]:
+                features = json.loads(archive.read(result['path']))['features']
+                self.assertEqual([f['id'] for f in features], [oid])
+                self.assertEqual(features[0]['properties']['layerId'], result['id'])
+        only, = split_3d_layer(dict(layer, objects=[bridge]))
+        self.assertEqual(only['id'], models['id'])
+
     def test_component_subsets(self):
         rectangle = Polygon(self.polygon.exterior)
         write_shp(self.root / 'reference.shp', rectangle)

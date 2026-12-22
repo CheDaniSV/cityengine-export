@@ -185,8 +185,9 @@ def collect_attributes(ce, obj, names, item, layer_id, warnings):
                     key=lambda key: (len(key), key))
     fields = available.difference(photos)
     selected = sorted(fields) if names is None else [key for key in names if key in fields]
-    if 'card_id' in fields and 'card_id' not in selected:
-        selected.append('card_id')
+    for key in ('card_id', 'always_3d'):
+        if key in fields and key not in selected:
+            selected.append(key)
     for name in selected + photos:
         try:
             value = ce.getAttribute(obj, name)
@@ -197,7 +198,11 @@ def collect_attributes(ce, obj, names, item, layer_id, warnings):
         try:
             converted = json_value(value)
             json.dumps(converted, ensure_ascii=False, allow_nan=False)
-            if name in photos:
+            if name == 'always_3d':
+                if converted == 1 or (isinstance(converted, string_types) and
+                                      converted.strip().lower() in ('true', '1')):
+                    item['always3d'] = True
+            elif name in photos:
                 if converted is not None and converted != '':
                     item.setdefault('photos', []).append([name, converted])
             else:
@@ -784,6 +789,19 @@ def component_options(config, identifier, name):
     return states
 
 
+def split_3d_layer(entry):
+    """Split before rasterization so a tagged object never leaves a flat copy."""
+    regular, models = [], []
+    for item in entry['objects']:
+        (models if item.get('always3d') else regular).append(item)
+    if not models:
+        return [entry]
+    states = dict(entry['components'], render2d='omit', model3d='on')
+    extra = dict(entry, id=entry['id'] + '-always-3d', name=entry['name'] + u' — 3D',
+                 objects=models, components=states)
+    return [dict(entry, objects=regular), extra] if regular else [extra]
+
+
 def run():
     status = ExportStatus()
     try:
@@ -955,10 +973,12 @@ def run_export(status):
             seen.add(oid)
             count += 1
             mode = config['geometryMode']
-            kind, batch_kind = geometry_and_batch(ce, obj, mode, oid in static_root_ids)
-            item = {'id': oid, 'name': as_text(ce.getName(obj)), 'attributes': {},
-                    'kind': kind}
+            item = {'id': oid, 'name': as_text(ce.getName(obj)), 'attributes': {}}
             collect_attributes(ce, obj, attribute_names, item, layer_id, job['attributeWarnings'])
+            if item.get('always3d') and mode == 'shapes':
+                mode = 'auto'
+            kind, batch_kind = geometry_and_batch(ce, obj, mode, oid in static_root_ids)
+            item['kind'] = kind
             cid = item['attributes'].get('card_id')
             if cid and cid not in cards:
                 raise ValueError('Unknown card_id on ' + oid + ': ' + as_text(cid))
@@ -980,7 +1000,8 @@ def run_export(status):
                 skipped = export_batch(ce, OBJExportModelSettings, batch_objects, batch_items, folder,
                                        'SHAPE_GEOMETRY' if kind == 'shape' else 'MODEL_GEOMETRY',
                                        allow_shape_fallback=config['geometryMode'] == 'auto' and kind == 'model',
-                                       materials=states['render2d'] != 'omit' or states['model3d'] != 'omit',
+                                       materials=states['render2d'] != 'omit' or states['model3d'] != 'omit'
+                                       or any(item.get('always3d') for item in batch_items),
                                        timings=stages['batches'], status=status)
                 for warning in skipped:
                     warning.update(layerId=layer_id, layerName=entry['name'])
@@ -1002,7 +1023,7 @@ def run_export(status):
                             break
             entry['objects'] = [item for item in entry['objects'] if 'obj' in item]
             if entry['objects']:
-                job['layers'].append(entry)
+                job['layers'].extend(split_3d_layer(entry))
             else:
                 job['skippedLayers'].append({'id': layer_id, 'name': entry['name'],
                                              'reason': 'All objects have empty geometry after cleanup'})
