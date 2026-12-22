@@ -10,6 +10,95 @@ import shutil
 
 ORIGINAL = u'сцена для кодекса.cej'
 COPY = u'cards-trial-20261222.cej'
+IZU_COPY = u'izu-trial-20261222.cej'
+
+
+def izu(ce, ex, folder, action, scene, note):
+    import filecmp
+    scenes = os.path.join(os.path.dirname(os.path.dirname(folder)), 'scenes')
+    original = os.path.join(scenes, ORIGINAL)
+    trial = os.path.join(scenes, IZU_COPY)
+    backup = os.path.join(folder, 'before-izu', 'saved.cej')
+    if action == 'izu-copy' and scene == ORIGINAL:
+        if os.path.exists(backup) or os.path.exists(trial):
+            raise RuntimeError('Backup or trial already exists')
+        ce.saveFile()
+        shutil.copyfile(original, backup)
+        shutil.copyfile(backup, trial)
+        ce.refreshFolder('/Khab_City/scenes')
+        ce.openFile('/Khab_City/scenes/' + IZU_COPY)
+        return
+    if action == 'izu-return' and scene == IZU_COPY:
+        ce.openFile('/Khab_City/scenes/' + ORIGINAL)
+        return
+    if (action, scene) not in [('izu-trial', IZU_COPY), ('izu-apply', ORIGINAL), ('izu-verify', ORIGINAL)]:
+        raise RuntimeError('Wrong scene')
+    if action == 'izu-apply' and (not os.path.exists(os.path.join(folder, 'izu-trial.json'))
+                                  or not filecmp.cmp(original, backup, False)):
+        raise RuntimeError('Check trial and saved original')
+    links = {16:(1,'C-1-2-8'),11:(2,'C-1-9-1'),14:(3,'C-2-5-3'),15:(4,'C-3-10-1'),17:(4,'C-3-10-1')}
+    with io.open(os.path.join(os.path.dirname(os.path.dirname(folder)), 'scripts', 'cityengine-export',
+                              'exports', 'izu.json'), encoding='utf8') as f:
+        source = {int(o['attrs']['FID']):o for o in json.load(f)}
+    layers = list(ce.getObjectsFrom(ce.scene,ce.isLayer))
+    old, = [l for l in layers if ex.as_text(ce.getName(l)) == u'Границы Х-Сити']
+    targets = [l for l in layers if ex.as_text(ce.getName(l)) == u'ИЗУ']
+    masters, = [l for l in layers if ex.as_text(ce.getName(l)) == ex.CARD_LAYER]
+    cards = {ex.as_text(ce.getAttribute(o,'card_id')):o for o in ce.getObjectsFrom(masters,ce.isShape)}
+    def checked(layer, expected):
+        found = {}
+        for obj in ce.getObjectsFrom(layer,ce.isShape):
+            fid = int(ce.getAttribute(obj,'FID'))
+            v = list(ce.getVertices(obj))
+            ref = source[fid]['vertices']
+            if fid in found or len(v)!=len(ref) or max(abs(a-b) for a,b in zip(v,ref))>0.001:
+                raise RuntimeError('Geometry changed: %d' % fid)
+            found[fid] = obj
+        if set(found)!=set(expected):
+            raise RuntimeError('Unexpected FIDs: '+str(sorted(found)))
+        return found
+    def attributes(fid):
+        number, cid = links[fid]
+        name = u'ИЗУ %d' % number
+        if number == 4:
+            name += u' | часть %d' % (1 if fid == 15 else 2)
+        attrs = {'name':name,'card_id':cid}
+        for k in (u'ЭТАП',u'ПОДЭТАП'):
+            attrs[k] = ex.json_value(ce.getAttribute(cards[cid],k))
+        return attrs
+    verify = action == 'izu-verify'
+    if not verify:
+        before = checked(old,source)
+        if targets or len(source)!=18:
+            raise RuntimeError('Unexpected layers')
+        attrs = {fid:attributes(fid) for fid in links}
+        target = ce.addShapeLayer(u'ИЗУ')
+        ce.copy([before[fid] for fid in links],False,target)
+        for fid,obj in checked(target,links).items():
+            ce.setName(obj,attrs[fid]['name'])
+            for key,value in attrs[fid].items():
+                ce.setAttribute(obj,key,value)
+        ce.setLayerPreferences(target,'Visible',True)
+    else:
+        target, = targets
+    out = []
+    for fid,obj in sorted(checked(target,links).items()):
+        attrs = attributes(fid)
+        if ex.as_text(ce.getName(obj))!=attrs['name'] or any(
+                ex.json_value(ce.getAttribute(obj,k))!=v for k,v in attrs.items()):
+            raise RuntimeError('Wrong attributes')
+        out.append(dict(id=ex.object_id(ce,obj),fid=fid,vertices=list(ce.getVertices(obj)),attrs=attrs))
+    if not verify:
+        ce.delete([before[fid] for fid in links])
+    checked(old,set(source)-set(links))
+    checked(target,links)
+    if not verify:
+        ce.saveFile()
+    with io.open(os.path.join(folder,action+'.json'),'w',encoding='utf8') as f:
+        f.write(ex.as_text(json.dumps(dict(id=ex.object_id(ce,target),objects=out))))
+    note('Verified 13 + 5 shapes')
+    if action == 'izu-apply':
+        ce.openFile('/Khab_City/scenes/' + IZU_COPY)
 
 
 def migrate(ce, ex, folder, note, verify):
@@ -131,7 +220,9 @@ def run():
             ce = CE()
             scene = ex.as_text(ce.scene())
             note(action + u': ' + scene)
-            if action == 'trial-copy' and scene == ORIGINAL:
+            if action.startswith('izu-'):
+                izu(ce, ex, folder, action, scene, note)
+            elif action == 'trial-copy' and scene == ORIGINAL:
                 target = os.path.join(root, 'scenes', COPY)
                 backup = os.path.join(folder, 'before-import.cej')
                 if os.path.exists(target) or os.path.exists(backup):
