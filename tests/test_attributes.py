@@ -8,6 +8,14 @@ from export_cityengine import as_text, json_value, collect_attributes, attribute
 
 
 class AttributeTests(unittest.TestCase):
+    def test_boulevard_coordinates(self):
+        from export_cityengine import boulevard_ring
+        class CE(object):
+            def getRuleFile(self, shape): return '/Khab_City/rules/' + shape + '.cga'
+            def getVertices(self, shape): return [2, 10, -5, 6, 8, -9, 10, 4, -7]
+        self.assertIsNone(boulevard_ring(CE(), 'Other'))
+        self.assertEqual(boulevard_ring(CE(), 'Boulevard_Optional_Lawn'), [[2, 5], [6, 9], [10, 7]])
+
     def test_graph_3d_uses_actual_children_and_preserves_selection(self):
         from export_cityengine import graph_3d_shapes, split_3d_layer
         class CE(object):

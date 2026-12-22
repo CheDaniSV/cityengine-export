@@ -13,6 +13,55 @@ from shapely import box, union_all
 
 
 class ProcessingTests(unittest.TestCase):
+    def test_limits_and_ordered_refill(self):
+        from processing import concurrency
+        from threading import Event
+        with patch('processing.os.cpu_count', return_value=28):
+            self.assertEqual(concurrency(0, 16384), 16)
+            self.assertEqual(concurrency(32, 16384), 24)
+            self.assertEqual(concurrency(16, 3072), 1)
+            p = Processing(dict(workers=2, cache=False), self.output)
+        reached = Event()
+        def delayed(n):
+            if n == 0:
+                self.assertTrue(reached.wait(5))
+            if n == 5:
+                reached.set()
+            return n
+        try:
+            self.assertEqual(list(p.ordered(delayed, range(16))), list(range(16)))
+            self.assertEqual(list(p.ordered(int, range(5), [p.buffer_bytes+1]*5)), list(range(5)))
+        finally:
+            p.close()
+
+    def test_progress_estimates(self):
+        import json
+        from processing import Progress
+        from component_dialog import progress_text
+        with patch('processing.perf_counter', side_effect=[0, 0, 5, 10]), patch('builtins.print') as log:
+            timings = {}
+            phase = Progress('Lot', 10, 16, {'Lot': (12, 35)}, timings)
+            phase.update(5)
+            data = json.loads(log.call_args.args[0].split(': ', 1)[1])
+            self.assertEqual((data['eta'], data['remaining']), (5, 40))
+            title, details = progress_text(data)
+            self.assertIn('5 / 10', title)
+            self.assertIn('00:40', details)
+            phase.update(10)
+            self.assertEqual(timings['Lot'], (10, 10))
+
+    def test_small_leaf_culling_preserves_samples(self):
+        from visuals import paint
+        rng = np.random.default_rng(59)
+        triangles = rng.uniform(-1, 16, (512, 1, 5)) + rng.uniform(-.45, .45, (512, 3, 5))
+        def image(batch):
+            canvas = np.zeros((16, 16, 4), dtype=np.uint8)
+            depth = np.full((16, 16), -np.inf)
+            for i in range(0, len(triangles), batch):
+                paint(canvas, depth, triangles[i:i+batch], (45, 99, 23, 255), None)
+            return depth
+        np.testing.assert_array_equal(image(512), image(1))
+
     def test_projected_shadow_retries_original_triangles_after_grid_error(self):
         from shapely.errors import GEOSException
         from visuals import projected_shadow

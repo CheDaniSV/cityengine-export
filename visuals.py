@@ -215,6 +215,14 @@ def merge_shadows(shadows, outlines, processing):
 
 def paint(canvas, depth, triangles, color, texture):
     """Orthographic z-buffer. Process strips so a large triangle cannot exhaust memory."""
+    if len(triangles) >= 64:
+        # A leaf smaller than one pixel can still cover its centre. Only cull
+        # triangles whose bounding box contains no sample centre on either axis.
+        xy = triangles[:, :, :2]
+        lo = np.ceil(xy.min(axis=1)-.5)
+        hi = np.floor(xy.max(axis=1)-.5)
+        keep = np.all((lo <= hi) & (hi >= 0) & (lo < depth.shape[::-1]), axis=1)
+        triangles = triangles[keep]
     for a, b, c in triangles:
         u, v = b - a, c - a
         det = u[0]*v[1] - v[0]*u[1]
@@ -306,6 +314,7 @@ def draw_tile(parts):
 
 
 def render_tiles(archive, prefix, surfaces, west, north, processing, max_zoom, originals, budget):
+    from processing import Progress
     # Each active worker owns one depth buffer; the ZIP has a single writer.
     remaining = 24576 - len(archive.namelist())
     zoom, size, origin, buckets = tile_index(surfaces, west, north, min(budget, max(4, remaining // 2)), max_zoom)
@@ -313,15 +322,23 @@ def render_tiles(archive, prefix, surfaces, west, north, processing, max_zoom, o
     lowest = min(12, highest)
     paths = {}
 
-    def store(x, y, raw):
+    def encode(raw):
+        if not raw:
+            return b""
+        def compress():
+            with Image.open(BytesIO(raw)) as image:
+                return webp(image)
+        return processing.cached("tileWebp85", sha256(raw).digest(), compress)
+
+    def store(x, y, raw, encoded):
         if not raw:
             return
         path = f"{prefix}-{zoom}-{x}-{y}.webp"
-        with Image.open(BytesIO(raw)) as image:
-            archive.writestr(path, webp(image), compress_type=0)
-        originals.seek(0, 2)
-        paths[zoom, x, y] = originals.tell(), len(raw)
-        originals.write(raw)
+        archive.writestr(path, encoded, compress_type=0)
+        with io_lock:
+            originals.seek(0, 2)
+            paths[zoom, x, y] = originals.tell(), len(raw)
+            originals.write(raw)
 
     textures = []
     for _, _, texture in surfaces:
@@ -350,33 +367,47 @@ def render_tiles(archive, prefix, surfaces, west, north, processing, max_zoom, o
             if len(buckets) < 32:
                 return draw_tile(parts)
             return processing.render(draw_tile, parts)
-        return x, y, processing.cached("tile", key.digest(), draw)
+        raw = processing.cached("tile", key.digest(), draw)
+        return x, y, raw, encode(raw)
 
-    for n, (x, y, raw) in enumerate(processing.ordered(render, buckets.items())):
-        if n % 50 == 0:
-            print(f"2D tiles: {n} / {len(buckets)} (z{zoom})", flush=True)
-        store(x, y, raw)
+    def write_level(fn, values):
+        label = f"{processing.layer} · тайлы z{zoom}"
+        progress = Progress(label, len(values), processing.processes if zoom == highest else processing.workers,
+                            processing.history, processing.timings)
+        key = "tileHits" if zoom == highest else "tileWebp85Hits"
+        initial = processing.stats[key]
+        for n, result in enumerate(processing.ordered(fn, values), 1):
+            store(*result)
+            progress.update(n, hits=min(n, processing.stats[key]-initial))
+
+    from threading import Lock
+    io_lock = Lock()
+    write_level(render, buckets.items())
     processing.release_textures()
     if not paths:
         raise ValueError("Empty 2D render: " + prefix)
     # Build lower levels from lossless tiles, avoiding repeated WebP compression.
+    def parent_tile(coords):
+        x, y = coords
+        parent = Image.new("RGBA", (TILE, TILE))
+        for i in range(2):
+            for j in range(2):
+                child = paths.get((zoom+1, 2*x+i, 2*y+j))
+                if child:
+                    with io_lock:
+                        originals.seek(child[0])
+                        data = originals.read(child[1])
+                    with Image.open(BytesIO(data)) as image:
+                        half = TILE//2
+                        rgba = image.convert("RGBA")
+                        parent.paste(rgba.resize((half, half), Image.Resampling.BOX), (i*half, j*half))
+        raw = tile_png(parent) if parent.getbbox() else b""
+        return x, y, raw, encode(raw)
+
     while zoom > lowest:
         parents = {(x//2, y//2) for z, x, y in paths if z == zoom}
         zoom -= 1
-        for x, y in sorted(parents):
-            processing.check_cancel()
-            parent = Image.new("RGBA", (TILE, TILE))
-            for i in range(2):
-                for j in range(2):
-                    child = paths.get((zoom+1, 2*x+i, 2*y+j))
-                    if child:
-                        originals.seek(child[0])
-                        with Image.open(BytesIO(originals.read(child[1]))) as image:
-                            half = TILE//2
-                            rgba = image.convert("RGBA")
-                            parent.paste(rgba.resize((half, half), Image.Resampling.BOX), (i*half, j*half))
-            if parent.getbbox():
-                store(x, y, tile_png(parent))
+        write_level(parent_tile, sorted(parents))
     return dict(tiles=prefix, minZoom=lowest, maxZoom=highest)
 
 
@@ -529,6 +560,7 @@ class Visuals:
                                                       self.processing, self.max_zoom, originals, self.tile_budget)
             result["render2d"]["coordinates"] = [self.to_geo.transform(*p) for p in corners]
         if self.wants("model3d"):
+            print(f"Stage: {self.processing.layer} · запись 3D", flush=True)
             self.stats = dict(percent=self.percent, errorCm=self.error_cm,
                               before=sum(len(data) // 3 for _, data in groups),
                               after=sum(part["count"] // 3 for part in parts))

@@ -343,7 +343,11 @@ def run_builder(exe, env, args, status, log):
         print(text)
         sys.stdout.flush()
         if status:
-            if text.startswith('Processing '):
+            if text.startswith('Progress: '):
+                status.send(json.loads(text[10:]), 'progress')
+            elif text.startswith('Stage: '):
+                status.send(text[7:])
+            elif text.startswith('Processing '):
                 status.send(u'Обработка слоя «' + text[11:].rsplit(': ', 1)[0] + u'»')
             elif text.startswith('2D tiles: '):
                 status.send(u'2D-рендер · тайлы ' + text[10:])
@@ -785,6 +789,20 @@ def export_terrain_basemap(ce, settings_class, config, staging, crs):
             'maxSize': config.get('maxSize', 4096), 'attribution': config.get('attribution', '')}
 
 
+def boulevard_ring(ce, obj):
+    """Only take the start shape of the known boulevard rules, never all Lots."""
+    rule = as_text(ce.getRuleFile(obj) or '').replace('\\', '/').split('/')[-1]
+    if rule not in ('Boulevard_Optional_Lawn.cga', 'Boulevard_From_Shape.cga'):
+        return None
+    try:
+        points = list(ce.getVertices(obj))
+    except Exception as error:
+        progress('Cannot read boulevard start shape; using model outline: ' + as_text(error))
+        return None
+    if len(points) >= 9 and len(points) % 3 == 0:
+        return [[float(x), -float(z)] for x, z in zip(points[::3], points[2::3])]
+
+
 def shadow_height(ce, obj):
     # Optional fallback for planar start shapes, independent of the card attributes.
     for key in ('height', '/ce/rule/towerHeight', '/ce/rule/height', '/ce/rule/roofHeight'):
@@ -917,6 +935,7 @@ def run_export(status):
         choices.append(dict(id=identifier, name=name, states=component_options(config, identifier, name),
                             simplification=options, maxZoom2d=zoom))
     if choices and config.get('showComponentDialog'):
+        choices[0]['parallelism'] = config.get('workers', 0)
         fd, path = tempfile.mkstemp(suffix='.json', dir=output_dir)
         os.close(fd)
         try:
@@ -928,6 +947,9 @@ def run_export(status):
             if choices is None:
                 progress('Export cancelled. Previous ZIP is unchanged.')
                 return
+            parallelism = choices[0].pop('parallelism', 0)
+            if parallelism != config.get('workers', 0):
+                config['workers'] = config['processes'] = parallelism
         finally:
             os.unlink(path)
     staging = status.staging = tempfile.mkdtemp(prefix='citymap-', dir=output_dir)
@@ -984,6 +1006,7 @@ def run_export(status):
                 status.check()
             object_number = object_index + 1
             if time.time() - last_metadata_progress >= 5:
+                status.send(u'Атрибуты · {0} · {1} / {2}'.format(entry['name'], object_index, len(objects)))
                 progress('Reading metadata: %d / %d layer objects; %d collected in total' %
                          (object_number - 1, len(objects), count))
                 last_metadata_progress = time.time()
@@ -1001,6 +1024,10 @@ def run_export(status):
                 mode = 'auto'
             kind, batch_kind = geometry_and_batch(ce, obj, mode, oid in static_root_ids)
             item['kind'] = kind
+            if (item['name'] == 'Lot' and kind == 'model' and ce.isShape(obj)
+                    and config.get('boulevardFootprints', True) and not item.get('always3d')
+                    and states['render2d'] != 'omit' and states['shadows'] == states['model3d'] == 'omit'):
+                item['boulevardRing'] = boulevard_ring(ce, obj)
             cid = item['attributes'].get('card_id')
             if cid and cid not in cards:
                 raise ValueError('Unknown card_id on ' + oid + ': ' + as_text(cid))
@@ -1012,6 +1039,7 @@ def run_export(status):
         stages['metadataSeconds'] += round(time.time() - metadata_started, 3)
         progress('Layer metadata ready: %d objects selected for export' % len(entry['objects']))
         if entry['objects']:
+            status.send(u'Выгрузка OBJ · {0} · объектов: {1}'.format(entry['name'], len(entry['objects'])))
             for kind in ('shape', 'model', 'static'):
                 batch_objects, batch_items = batches[kind]
                 if not batch_objects:

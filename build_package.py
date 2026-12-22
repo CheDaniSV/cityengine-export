@@ -82,13 +82,24 @@ def read_shp(path, expected_crs, native_scene_export=False):
     return polygonal(union_all(parts))
 
 
-def read_obj_projection(paths, processing=None, meshes=None, with_materials=False):
+def read_obj_projection(paths, processing=None, meshes=None, with_materials=False, ring=None):
     """Read only the triangulated v/f subset emitted by our native OBJ settings.
 
     We deliberately reject ngons rather than invent a fan that could fill holes.
     CityEngine uses meters, Y-up: easting=X, northing=-Z, offsets disabled.
     This convention is checked against a native SHP before any model is packed.
     """
+    if meshes is None and processing and processing.db is not None:
+        # A geometry-only cache hit needs no parsing of OBJ vertices or faces.
+        key = hashlib.sha256()
+        for path in paths:
+            with open(path, 'rb') as source:
+                digest = hashlib.sha256()
+                for block in iter(lambda: source.read(1024*1024), b''):
+                    digest.update(block)
+                key.update(digest.digest())
+        return from_wkb(processing.cached('objOutline', key.digest(),
+                                         lambda: read_obj_projection(paths).wkb))
     chunks = []
     sources = []
     digest = hashlib.sha256()
@@ -149,13 +160,30 @@ def read_obj_projection(paths, processing=None, meshes=None, with_materials=Fals
         if meshes is not None:
             sources.append((Path(path), libraries, groups))
 
+    # The lot owns the selection polygon, while tile_index still sees every
+    # original triangle (including foliage outside the start-shape boundary).
+    lot = Polygon(ring) if ring and len(ring) >= 3 else None
+    if lot is not None and lot.is_valid and lot.area > 0 and chunks:
+        x0, y0, x1, y1 = lot.bounds
+        if not any(np.any(((chunk[:, :, 0].max(axis=1) >= x0) & (chunk[:, :, 0].min(axis=1) <= x1) &
+                           (chunk[:, :, 1].max(axis=1) >= y0) & (chunk[:, :, 1].min(axis=1) <= y1))
+                          & (triangle_areas(chunk) > 1e-10)) for chunk in chunks):
+            lot = None
+    else:
+        lot = None
+
     def project():
         merged = union_all([union_triangles(chunk) for chunk in chunks])
         if merged.is_empty or merged.area <= 0:
             raise EmptyFootprint('OBJ has no non-zero area in top view')
         return polygonal(merged)
 
-    if processing:
+    if lot is not None:
+        footprint = lot
+        if processing:
+            with processing.lock:
+                processing.stats['boulevardOutlines'] += 1
+    elif processing:
         with processing.measure('projectionWorker'):
             footprint = from_wkb(processing.cached('footprint', digest.digest(), lambda: project().wkb))
     else:
@@ -167,13 +195,16 @@ def read_obj_projection(paths, processing=None, meshes=None, with_materials=Fals
     return footprint
 
 
-def union_triangles(triangles):
-    data = np.asarray(triangles, dtype=float)
-    # Vertical faces collapse into lines. Exclude only numerically zero area.
+def triangle_areas(data):
+    """Twice the projected area. Vertical faces collapse into lines."""
     a = data[:, 1] - data[:, 0]
     b = data[:, 2] - data[:, 0]
-    twice_area = np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
-    return union_all(polygons(data[twice_area > 1e-10]))
+    return np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+
+
+def union_triangles(triangles):
+    data = np.asarray(triangles, dtype=float)
+    return union_all(polygons(data[triangle_areas(data) > 1e-10]))
 
 
 def verify_calibration(calibration, crs):
@@ -309,6 +340,7 @@ def log_sizes(name, sizes):
 
 
 def build_package(job, output, processing):
+    from processing import Progress
     print('Preparing GeoJSON and ZIP: checking CRS and input metadata...', flush=True)
     crs = CRS.from_user_input(job['sourceCrs'])
     if not crs.is_projected or any(abs(axis.unit_conversion_factor - 1) > 1e-9 for axis in crs.axis_info[:2]):
@@ -380,15 +412,31 @@ def build_package(job, output, processing):
                         return item, None, None
                     meshes = [] if visual or (visuals and visuals.wants('shadows')) else None
                     try:
-                        footprint = read_obj_projection(item['obj'], processing, meshes, visual)
+                        ring = None
+                        if (visuals and visuals.wants('render2d') and not visuals.wants('model3d')
+                                and not visuals.wants('shadows') and not item.get('fallback')):
+                            ring = item.get('boulevardRing')
+                        footprint = read_obj_projection(item['obj'], processing, meshes, visual, ring)
                     except EmptyFootprint as error:
                         return item, error, None
                     return item, footprint, visuals.prepare(item, footprint, meshes) if visuals else None
 
                 started = perf_counter()
-                for item_number, (item, geometry, prepared) in enumerate(processing.ordered(prepare, layer['objects'])):
-                    if item_number % 250 == 0:
-                        print('Processing %s: %d / %d' % (layer['name'], item_number, len(layer['objects'])), flush=True)
+                objects = layer['objects']
+                processing.layer = f"{order+1}/{len(job['layers'])} · {layer['name']}"
+                progress = Progress(processing.layer + ' · объекты', len(objects), processing.workers,
+                                    processing.history, processing.timings)
+                sizes = [sum(os.path.getsize(path) for path in item.get('obj', [])) for item in objects]
+                weights = [max(16384, size) for size in sizes]
+                work = sum(weights)
+                completed = 0
+                def outline_hits():
+                    return processing.stats['footprintHits'] + processing.stats['objOutlineHits']
+                initial = outline_hits()
+                for item_number, (item, geometry, prepared) in enumerate(processing.ordered(prepare, objects, sizes)):
+                    completed += weights[item_number]
+                    progress.update(item_number+1, item['name'], min(item_number+1, outline_hits()-initial),
+                                    completed/work)
                     if item['id'] in feature_ids:
                         raise ValueError('Duplicate object ID in layer: ' + item['id'])
                     feature_ids.add(item['id'])
@@ -426,6 +474,7 @@ def build_package(job, output, processing):
                                                        'reason': 'No non-zero area in top view'})
                     continue
                 digest = hashlib.sha256(identifier.encode('utf-8')).hexdigest()
+                print(f'Stage: {processing.layer} · сборка компонентов', flush=True)
                 with processing.measure('visuals'):
                     components = visuals.write(archive, digest, converter, json_bytes) if visuals else None
                 if visuals and not components:

@@ -291,6 +291,41 @@ class PackageTests(unittest.TestCase):
                 areas.append(shape(json.loads(z.read(path))).area)
         self.assertGreater(areas[1], areas[0])
 
+    def test_boulevard_preserves_render_and_changes_only_outline(self):
+        from unittest.mock import patch
+        from processing import Processing
+        rect = Polygon([(500000, 5350000), (500012, 5350000), (500012, 5350012), (500000, 5350012)])
+        path = self.root / 'trees.obj'
+        write_obj(path, rect)
+        write_shp(self.root / 'reference.shp', rect)
+        self.job['calibration'] = dict(shp=str(self.root/'reference.shp'), obj=[str(path)])
+        layer = self.job['layers'][0]
+        layer.update(components=dict(geometry='on', shadows='omit', render2d='on', model3d='omit'),
+                     maxZoom2d=19)
+        tree = dict(id='tree', name='Lot', kind='model', obj=[str(path)])
+        layer['objects'] = [tree]
+        def render():
+            package.build(self.job, self.output)
+            with zipfile.ZipFile(self.output) as z:
+                return {n:z.read(n) for n in z.namelist() if n.endswith('.webp')}
+        original = render()
+        self.assertTrue(original)
+        tree['boulevardRing'] = list(rect.buffer(-1).exterior.coords)
+        self.assertEqual(original, render())
+        profile = json.loads(self.output.with_suffix('.profile.json').read_bytes())
+        self.assertEqual(profile['cache']['boulevardOutlines'], 1)
+        self.assertGreater(profile['cache']['tileWebp85Hits'], 0)
+        self.assertTrue(package.read_obj_projection([path], ring=[[0,0],[1,1],[0,1]]).equals(rect))
+        cache = Processing({}, self.output)
+        try:
+            self.assertTrue(package.read_obj_projection([path], cache).equals(rect))
+            with patch.object(package, 'union_triangles', side_effect=AssertionError):
+                self.assertTrue(package.read_obj_projection([path], cache).equals(rect))
+            write_obj(path, rect, offset=1)
+            self.assertFalse(package.read_obj_projection([path], cache).equals(rect))
+        finally:
+            cache.close()
+
     def test_parallel_cache_and_texture_change(self):
         from PIL import Image
         from unittest.mock import patch

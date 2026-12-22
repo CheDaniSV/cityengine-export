@@ -105,6 +105,15 @@ def choose(path):
     layout.addWidget(note)
     actions = qt.QHBoxLayout()
     layout.addLayout(actions)
+    from processing import concurrency, available_mb
+    actions.addWidget(qt.QLabel("Параллелизм сборки:"))
+    workers = qt.QSpinBox()
+    workers.setRange(0, 24)
+    workers.setSpecialValueText(f"Авто ({concurrency(0, available_mb())})")
+    workers.setValue(rows[0].get('parallelism') or 0)
+    workers.setToolTip("0 — автоматически. До 24 потоков подготовки и процессов рендера. "
+                       "Лимит снижается при нехватке памяти. На генерацию CityEngine не влияет.")
+    actions.addWidget(workers)
     actions.addStretch()
     cancel, export = qt.QPushButton("Отмена"), qt.QPushButton("Экспортировать")
     actions.addWidget(cancel)
@@ -112,6 +121,7 @@ def choose(path):
     cancel.clicked.connect(dialog.reject)
 
     def save():
+        rows[0]['parallelism'] = workers.value()
         for i, row in enumerate(rows, 1):
             for col, key in enumerate(KEYS, 1):
                 row["states"][key] = STATES[table.cellWidget(i, col).currentIndex()]
@@ -134,6 +144,21 @@ def choose(path):
     export.setDefault(True)
     dialog.resize(1220, min(650, 230 + len(rows) * 32))
     path.write_text(json.dumps(rows if dialog.exec() else None), encoding="utf-8")
+
+
+def progress_text(info):
+    done, total = info['done'], info['total']
+    title = info['label'] + f"\n{done:,} / {total:,}".replace(',', ' ')
+    if info['item'] and done:
+        title += ' · ' + info['item'][:48]
+    details = f"Параллелизм: {info['workers']} · Из кэша: {info['hits']}"
+    if info['eta'] is not None:
+        minutes, seconds = divmod(info['eta'], 60)
+        details += f"\nДо конца этапа ≈ {minutes:02}:{seconds:02}"
+    if info.get('remaining'):
+        minutes, seconds = divmod(info['remaining'], 60)
+        details += f"\nДо готовности ZIP ≈ {minutes:02}:{seconds:02} (по прошлой сборке)"
+    return title, details
 
 
 def show_progress(stream, cancel_path):
@@ -194,6 +219,7 @@ def show_progress(stream, cancel_path):
     detail = qt.QLabel("Дождитесь сообщения о готовности. В папке ещё может лежать ZIP от прошлого экспорта.")
     elapsed = qt.QLabel()
     bar = qt.QProgressBar()
+    bar.setTextVisible(False)
     bar.setRange(0, 0)
     bar.setFixedHeight(6)
     for label in (stage, detail):
@@ -236,10 +262,22 @@ def show_progress(stream, cancel_path):
         try:
             while True:
                 state, message = events.get_nowait()
+                if state == "progress":
+                    if cancel.isEnabled():
+                        title, details = progress_text(message)
+                        stage.setText(title)
+                        detail.setText(details)
+                        bar.setRange(0, max(1, message['total']))
+                        bar.setValue(message['done'])
+                        window.adjustSize()
+                    continue
                 if state == "saving":
                     cancel.hide()
                     heading.setText("Завершение экспорта")
                 if state in ("working", "saving"):
+                    bar.setRange(0, 0)
+                    if cancel.isEnabled():
+                        detail.setText("Дождитесь сообщения о готовности ZIP.")
                     stage.setText(message)
                     window.adjustSize()
                     continue
