@@ -935,6 +935,8 @@ def run_export(status):
         choices.append(dict(id=identifier, name=name, states=component_options(config, identifier, name),
                             simplification=options, maxZoom2d=zoom))
     if choices and config.get('showComponentDialog'):
+        choices[0]['presetRoot'] = job['projectRoot']
+        choices[0]['scene'] = job['scene']
         choices[0]['parallelism'] = config.get('workers', 0)
         fd, path = tempfile.mkstemp(suffix='.json', dir=output_dir)
         os.close(fd)
@@ -957,6 +959,8 @@ def run_export(status):
     if config.get('showProgressDialog', config.get('showComponentDialog', True)):
         status.start(exe, env)
     settings_by_id = dict((row['id'], row) for row in choices)
+    positions = dict((row['id'], i) for i, row in enumerate(choices))
+    layers.sort(key=lambda layer: positions.get(object_id(ce, layer), len(choices)))
     export_started = time.time()
     job['workers'] = config.get('workers', 0)
     job['processes'] = config.get('processes', 0)
@@ -997,6 +1001,8 @@ def run_export(status):
                  'objects': [], 'components': states,
                  'maxZoom2d': settings_by_id[layer_id]['maxZoom2d'],
                  'simplification': settings_by_id[layer_id]['simplification']}
+        if 'display' in settings_by_id[layer_id]:
+            entry['display'] = settings_by_id[layer_id]['display']
         batches = {'shape': ([], []), 'model': ([], []), 'static': ([], [])}
         seen = set()
         progress('Reading metadata: 0 / %d layer objects' % len(objects))

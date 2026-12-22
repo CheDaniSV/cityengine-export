@@ -12,7 +12,7 @@
 
 1. Скачайте ZIP репозитория и распакуйте его. Назовите распакованную папку cityengine-export.
 2. Откройте проект со сценой в CityEngine. В панели **Navigator** щёлкните правой кнопкой мыши по проекту и выберите **Show in File Manager**.
-3. Скопируйте всю папку cityengine-export в папку scripts проекта, включая visuals.py, processing.py и component_dialog.py.
+3. Скопируйте всю папку cityengine-export в папку scripts проекта, включая visuals.py, processing.py, layer_profiles.py и component_dialog.py.
 4. В CityEngine выберите **Scripts → Add Script…**. Откройте scripts/cityengine-export и выберите export_cityengine.py. В меню **Scripts** появится команда **export_cityengine**.
 
 Скрипт находит конфигурацию и сборщик в своей папке. Путь к экспортёру указывать вручную не нужно.

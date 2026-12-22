@@ -491,6 +491,12 @@ def build_package(job, output, processing):
                                            'order': order, 'visible': layer.get('visible', True),
                                            'color': '#' + digest[:6], 'opacity': 0.65,
                                            'featureCount': len(features)})
+                if 'display' in layer:
+                    display = layer['display']
+                    if identifier.endswith('-always-3d'):
+                        display = dict(id=identifier, title=display['label'] + ' — 3D',
+                                       label=display['label'] + ' — 3D')
+                    manifest['layers'][-1]['display'] = display
                 if components:
                     manifest['layers'][-1]['components'] = components
                 total += len(features)

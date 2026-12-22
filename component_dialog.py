@@ -4,7 +4,8 @@ import os
 from pathlib import Path
 import sys
 
-KEYS = ("geometry", "shadows", "render2d", "model3d")
+from copy import deepcopy
+from layer_profiles import KEYS, LIMITS, Profiles, group, sources
 STATES = ("on", "hidden", "omit")
 
 
@@ -36,71 +37,67 @@ def choose(path):
     layout = qt.QVBoxLayout(dialog)
     layout.addWidget(qt.QLabel("«Показать» и «Скрыть» сохраняют данные в ZIP. «Исключить» убирает их из пакета."))
     layout.addWidget(qt.QLabel("3D: 100% — оригинал. Меньший процент задаёт цель; допуск может ограничить упрощение."))
-    table = qt.QTableWidget(len(rows) + 1, 8)
-    layout.addWidget(table)
-    table.verticalHeader().hide()
-    table.setHorizontalHeaderLabels(["Слой", "Геометрия", "Тени", "2D-рендер", "3D-модель",
-                                     "Оставить 3D", "Допуск, см", "Макс. зум 2D"])
-    table.setColumnWidth(0, 280)
+    profiles = Profiles(rows)
+    profile_bar = qt.QHBoxLayout()
+    toolbar = qt.QHBoxLayout()
+    layout.addLayout(profile_bar)
+    layout.addLayout(toolbar)
+    picker = qt.QComboBox()
+    picker.setMinimumContentsLength(20)
+    picker.setSizeAdjustPolicy(qt.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    profile_bar.addWidget(qt.QLabel("Профиль:"))
+    profile_bar.addWidget(picker)
+    view = qt.QAbstractItemView
+
+    class Tree(qt.QTreeWidget):
+        def keyPressEvent(self, event):
+            if event.key() == 0x01000031:  # F2
+                rename()
+            else:
+                super().keyPressEvent(event)
+
+        def contextMenuEvent(self, event):
+            menu = qt.QMenu(self)
+            for title, action in commands:
+                menu.addAction(title, action)
+            menu.exec(event.globalPos())
+
+        def dropEvent(self, event):
+            selected = self.selectedItems()
+            if len(selected) != 1 or not selected[0].node:
+                return event.ignore()
+            item = selected[0]
+            where = self.dropIndicatorPosition()
+            pos = view.DropIndicatorPosition
+            point = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            dest = self.itemAt(point)
+            target = dest.node if dest else None
+            parent = dest.parent().node if dest and dest.parent() else None
+            if dest and not target:
+                target = profiles.nodes[0]
+                where = pos.AboveItem
+            if where == pos.OnItem and target and "children" in target:
+                parent, target = target, None
+            if profiles.move(item.node, item.parent().node if item.parent() else None,
+                             target, parent, where == pos.BelowItem):
+                # We already moved the data. Suppress Qt's second removal.
+                event.ignore()
+                render()
+            else:
+                event.ignore()
+
+    tree = Tree()
+    tree.setHeaderLabels(["Слой", "Геометрия", "Тени", "2D-рендер", "3D-модель",
+                          "Оставить 3D", "Допуск, см", "Макс. зум 2D"])
+    tree.setColumnWidth(0, 320)
     for col in range(1, 8):
-        table.setColumnWidth(col, 128)
-    table.setCellWidget(0, 0, qt.QLabel("  Все слои"))
-    for i, row in enumerate(rows, 1):
-        label = qt.QLabel()
-        label.setTextFormat(type(label.textFormat())(0))  # PlainText
-        label.setText("  " + row["name"])
-        label.setToolTip(row["id"])
-        table.setCellWidget(i, 0, label)
-
-    def apply_all(col, index):
-        if index:
-            for i in range(1, len(rows) + 1):
-                table.cellWidget(i, col).setCurrentIndex(index - 1)
-            table.cellWidget(0, col).setCurrentIndex(0)
-
-    for col, key in enumerate(KEYS, 1):
-        for i in range(len(rows) + 1):
-            box = qt.QComboBox()
-            if not i:
-                box.addItem("Задать всем…")
-            box.addItems(["Показать", "Скрыть", "Исключить"])
-            if i:
-                box.setCurrentIndex(STATES.index(rows[i - 1]["states"][key]))
-            else:
-                box.currentIndexChanged.connect(lambda index, c=col: apply_all(c, index))
-            table.setCellWidget(i, col, box)
-    def set_all(col, value):
-        if value:
-            for i in range(1, len(rows) + 1):
-                table.cellWidget(i, col).setValue(value)
-            table.cellWidget(0, col).setValue(0)
-
-    for col, key, default, limit in [(5, "percent", 100, 100), (6, "errorCm", 5, 1000), (7, "maxZoom2d", 20, 21)]:
-        for i in range(len(rows) + 1):
-            spin = qt.QSpinBox()
-            spin.setRange(1 if i else 0, limit)
-            spin.setKeyboardTracking(False)
-            if col == 5:
-                spin.setSuffix("%")
-            if i:
-                settings = rows[i - 1] if col == 7 else rows[i - 1].get("simplification", {})
-                spin.setValue(settings.get(key, default))
-            else:
-                spin.setSpecialValueText("Всем…")
-                spin.valueChanged.connect(lambda value, c=col: set_all(c, value))
-            table.setCellWidget(i, col, spin)
-
-    def enable_options(i):
-        table.cellWidget(i, 7).setEnabled(table.cellWidget(i, 3).currentIndex() != STATES.index("omit"))
-        active = table.cellWidget(i, 4).currentIndex() != STATES.index("omit")
-        table.cellWidget(i, 5).setEnabled(active)
-        table.cellWidget(i, 6).setEnabled(active and table.cellWidget(i, 5).value() < 100)
-
-    for i in range(1, len(rows) + 1):
-        table.cellWidget(i, 3).currentIndexChanged.connect(lambda _, r=i: enable_options(r))
-        table.cellWidget(i, 4).currentIndexChanged.connect(lambda _, r=i: enable_options(r))
-        table.cellWidget(i, 5).valueChanged.connect(lambda _, r=i: enable_options(r))
-        enable_options(i)
+        tree.setColumnWidth(col, 122)
+    tree.setSelectionMode(view.SelectionMode.ExtendedSelection)
+    tree.setDragDropMode(view.DragDropMode.InternalMove)
+    tree.setExpandsOnDoubleClick(False)
+    layout.addWidget(tree)
+    layout.addWidget(qt.QLabel("↑ — настройка группы. Перетаскивайте за название. "
+                               "Профили сохраняются при нажатии «Экспортировать»."))
     note = qt.QLabel("Меньший зум 2D уменьшает размер и детализацию тайлов. Лимиты: ZIP 512 МиБ, после распаковки 1 ГиБ.")
     layout.addWidget(note)
     actions = qt.QHBoxLayout()
@@ -120,14 +117,177 @@ def choose(path):
     actions.addWidget(export)
     cancel.clicked.connect(dialog.reject)
 
+    def profile():
+        return profiles.data[profiles.active]
+
+    workers.valueChanged.connect(lambda n: profile().update(workers=n))
+    labels = ["Показать", "Скрыть", "Исключить"]
+    items = []
+
+    def update_options():
+        for item in items:
+            parent = item.parent()
+            opts = item.node["options"]
+            defaults = parent.node["options"] if parent else {}
+            effective = {**defaults, **opts}
+            for col, key in enumerate((*KEYS, *LIMITS), 1):
+                control = tree.itemWidget(item, col)
+                if parent:
+                    value = defaults[key]
+                    if key in KEYS:
+                        control.setItemText(0, "↑ " + labels[STATES.index(value)])
+                    else:
+                        control.setSpecialValueText("↑ " + str(value))
+                if col >= 5 and "children" not in item.node:
+                    active = effective["model3d"] != "omit"
+                    control.setEnabled(effective["render2d"] != "omit" if col == 7 else
+                                       active and (col == 5 or effective["percent"] < 100))
+
+    def change(node, key, value):
+        if node is None:
+            if value is not None:
+                for item in items:
+                    opts = item.node["options"]
+                    if item.parent():
+                        opts.pop(key, None)
+                    else:
+                        opts[key] = value
+                render()
+            return
+        if value is None:
+            node["options"].pop(key, None)
+        else:
+            node["options"][key] = value
+        update_options()
+
+    def add(node, parent=None):
+        title = profiles.title(node) if node else "Все слои"
+        if node and (id(profile()), node["id"]) in profiles.new:
+            title += "  · Новый"
+        item = qt.QTreeWidgetItem(parent or tree, [title])
+        item.node = node
+        if node:
+            items.append(item)
+            if node["id"] in profiles.rows:
+                item.setToolTip(0, profiles.rows[node["id"]]["name"] + "\n" + node["id"])
+        optional = bool(parent or not node)
+        for col, key in enumerate((*KEYS, *LIMITS), 1):
+            value = node["options"].get(key) if node else None
+            if key in KEYS:
+                field = qt.QComboBox()
+                if optional:
+                    field.addItem("↑" if parent else "Задать всем…")
+                for text, state in zip(labels, STATES):
+                    field.addItem(text, state)
+                field.setCurrentIndex(STATES.index(value) + int(optional) if value else 0)
+                field.currentIndexChanged.connect(lambda i, k=key, f=field: change(node, k, f.itemData(i)))
+            else:
+                field = qt.QSpinBox()
+                field.setRange(0 if optional else 1, LIMITS[key])
+                field.setKeyboardTracking(False)
+                if not node:
+                    field.setSpecialValueText("Всем…")
+                if key == "percent":
+                    field.setSuffix("%")
+                field.setValue(value or 0)
+                field.valueChanged.connect(lambda n, k=key: change(node, k, n or None))
+            tree.setItemWidget(item, col, field)
+        if node and "children" in node:
+            for child in node["children"]:
+                if child["id"] in profiles.rows:
+                    add(child, item)
+            item.setExpanded(node["id"] not in collapsed)
+
+    collapsed = set()
+    tree.itemCollapsed.connect(lambda item: collapsed.add(item.node["id"]))
+    tree.itemExpanded.connect(lambda item: collapsed.discard(item.node["id"]))
+
+    def render():
+        picker.blockSignals(True)
+        picker.clear()
+        picker.addItems(list(profiles.data))
+        picker.setCurrentText(profiles.active)
+        picker.blockSignals(False)
+        workers.setValue(profile()["workers"])
+        items.clear()
+        tree.clear()
+        add(None)
+        for node in profiles.nodes:
+            if any(child["id"] in profiles.rows for child in sources([node])):
+                add(node)
+        update_options()
+
+    def switch(name):
+        profiles.active = name
+        render()
+
+    def ask(title, initial=""):
+        text, ok = qt.QInputDialog.getText(dialog, title, "Название:", text=initial)
+        return text.strip() if ok else ""
+
+    def edit_profile(copy):
+        name = ask("Профиль", "" if copy else profiles.active)
+        if name in profiles.data:
+            if name != profiles.active or copy:
+                qt.QMessageBox.warning(dialog, "Профиль", "Это имя уже занято.")
+        elif name:
+            profiles.data[name] = deepcopy(profile()) if copy else profiles.data.pop(profiles.active)
+            switch(name)
+
+    def remove_profile():
+        if len(profiles.data) == 1:
+            return
+        if qt.QMessageBox.question(dialog, "Удаление", "Удалить текущий профиль?") == qt.QMessageBox.StandardButton.Yes:
+            del profiles.data[profiles.active]
+            switch(next(iter(profiles.data)))
+
+    def rename():
+        item = tree.currentItem()
+        if item and item.node:
+            title = ask("Переименовать слой", profiles.title(item.node))
+            if title:
+                item.node["title"] = title
+                item.setText(0, title)
+
+    def merge(minimum=2):
+        selected = [i.node for i in items if i.isSelected()]
+        if len(selected) < minimum or any("children" in n or n not in profiles.nodes for n in selected):
+            qt.QMessageBox.information(dialog, "Новый слой", f"Выберите исходные слои верхнего уровня: минимум {minimum}.")
+            return
+        title = ask("Новый слой")
+        if title:
+            index = profiles.nodes.index(selected[0])
+            for node in selected:
+                profiles.nodes.remove(node)
+            profiles.nodes.insert(index, group(title, selected))
+            render()
+
+    def split():
+        for item in items:
+            if item.isSelected() and "children" in item.node:
+                profiles.split(item.node)
+        render()
+
+    commands = [("＋ Создать слой", lambda: merge(1)), ("Объединить", lambda: merge(2)),
+                ("Разъединить", split), ("Переименовать", rename)]
+    profile_commands = [("＋ Копия", lambda: edit_profile(True)), ("Имя профиля", lambda: edit_profile(False)),
+                        ("Удалить профиль", remove_profile)]
+    for bar, actions_list in [(profile_bar, profile_commands), (toolbar, commands)]:
+        for title, callback in actions_list:
+            button = qt.QPushButton(title)
+            button.setAutoDefault(False)
+            bar.addWidget(button)
+            button.clicked.connect(callback)
+        bar.addStretch()
+    picker.currentTextChanged.connect(switch)
+    tree.itemDoubleClicked.connect(lambda *_: rename())
+    render()
+    output = None
+
     def save():
-        rows[0]['parallelism'] = workers.value()
-        for i, row in enumerate(rows, 1):
-            for col, key in enumerate(KEYS, 1):
-                row["states"][key] = STATES[table.cellWidget(i, col).currentIndex()]
-            row["simplification"] = dict(percent=table.cellWidget(i, 5).value(),
-                                         errorCm=table.cellWidget(i, 6).value())
-            row["maxZoom2d"] = table.cellWidget(i, 7).value()
+        nonlocal output
+        output = profiles.result()
+        for row in output:
             if row["states"]["model3d"] != "omit" and row["simplification"]["percent"] < 100:
                 from model_simplification import optimizer
                 try:
@@ -135,15 +295,20 @@ def choose(path):
                 except RuntimeError as error:
                     note.setText(str(error))
                     return
-        if not any(value != "omit" for row in rows for value in row["states"].values()):
+        if not any(value != "omit" for row in output for value in row["states"].values()):
             note.setText("Выберите хотя бы один компонент для экспорта.")
+            return
+        try:
+            profiles.save()
+        except OSError as error:
+            note.setText(str(error))
             return
         dialog.accept()
 
     export.clicked.connect(save)
     export.setDefault(True)
-    dialog.resize(1220, min(650, 230 + len(rows) * 32))
-    path.write_text(json.dumps(rows if dialog.exec() else None), encoding="utf-8")
+    dialog.resize(1240, min(740, 330 + len(rows) * 34))
+    path.write_text(json.dumps(output if dialog.exec() else None), encoding="utf-8")
 
 
 def progress_text(info):

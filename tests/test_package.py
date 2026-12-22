@@ -220,10 +220,13 @@ class PackageTests(unittest.TestCase):
         self.assertLess(self.polygon.symmetric_difference(restored).area, 0.01)
 
     def test_duplicate_names_and_rename_keep_separate_ids(self):
+        display = dict(id="group-a", title="Здания", label="Дом")
+        self.job['layers'][0]['display'] = display
         layer2 = copy.deepcopy(self.job['layers'][0])
         layer2['id'] = 'layer-2'
         self.job['layers'].append(layer2)
         first = package.build(self.job, self.output)
+        self.assertEqual([layer['display'] for layer in first['layers']], [display, display])
         self.assertNotEqual(first['layers'][0]['path'], first['layers'][1]['path'])
         self.job['layers'][0]['name'] = 'Renamed'
         self.job['layers'].pop()
