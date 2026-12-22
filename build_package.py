@@ -358,6 +358,8 @@ def build_package(job, output, processing):
         photo_cache = {}
         warnings = list(job.get('attributeWarnings', []))
         with zipfile.ZipFile(temporary, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            if job.get('cards'):
+                manifest['cards'] = write_cards(archive, job, photo_cache, warnings)
             for order, layer in enumerate(job['layers']):
                 processing.check_cancel()
                 first_entry = len(archive.infolist())
@@ -524,6 +526,15 @@ def photo_bytes(path):
         out = io.BytesIO()
         clean.save(out, 'PNG' if alpha else 'JPEG', quality=92)
         return out.getvalue(), 'png' if alpha else 'jpg'
+
+
+def write_cards(archive, job, cache, warnings):
+    result = []
+    for master in job['cards']:
+        card = {k: master[k] for k in ('id', 'name', 'stage', 'substage', 'stageName', 'substageName', 'sections')}
+        card['images'] = write_photos(archive, job, master, 'cards', cache, warnings)
+        result.append(card)
+    return result
 
 
 def write_photos(archive, job, item, layer_id, cache, warnings):

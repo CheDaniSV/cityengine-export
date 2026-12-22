@@ -121,12 +121,72 @@ def attribute_filter(config):
     return names
 
 
+CARD_LAYER = u'Карточки'
+BUILDING_FIELDS = ('card_id', 'building', 'building__levels', 'floors', 'height', 'area_m2',
+                   'year_built', 'address', 'description', 'name')
+
+
+def public_building(attributes):
+    return dict((key, attributes[key]) for key in BUILDING_FIELDS if key in attributes)
+
+
+CARD_FIELDS = [
+    (u'О комплексе', [
+        (u'Сроки_реализации', u'Сроки реализации'), (u'Площадь_ГНС', u'Общая площадь ГНС'),
+        (u'Полезная_площадь', u'Полезная площадь'), (u'Жилая_площадь', u'Общая жилая площадь'),
+        (u'Общественная_площадь', u'Общественная площадь'), (u'Вместимость', u'Вместимость'),
+        (u'Площадь_участка', u'Площадь участка'), (u'Объем_насыпи', u'Объем насыпи'),
+        (u'Сроки_засыпки', u'Сроки засыпки'), (u'Общая_площадь', u'Общая площадь'),
+        (u'Снятие_ограничений', u'Снятие ограничений'), (u'Этажность', u'Этажность'),
+        (u'Парковочные_места', u'Количество м/м'), (u'Этажность_высота', u'Этажность/высота')]),
+    (u'Потребности ресурсов', [
+        (u'Электроснабжение', u'Электроснабжение'),
+        (u'Водоснабжение', u'Водоснабжение и водоотведение (водопотребление)'),
+        (u'Теплоснабжение', u'Теплоснабжение')]),
+    (u'Участник/инвестор', [(u'Инвестор', u'Участник/инвестор')])]
+
+
+def read_cards(ce, layers):
+    masters = [layer for layer in layers if as_text(ce.getName(layer)) == CARD_LAYER]
+    if not masters:
+        return {}, layers
+    if len(masters) != 1 or not ce.isShapeLayer(masters[0]):
+        raise ValueError('Expected a single Cards shape layer')
+    cards = {}
+    keys = [u'card_id', u'name', u'ЭТАП', u'ПОДЭТАП', u'Название_этапа', u'Название_подэтапа', 'card_order']
+    keys.extend(key for _, fields in CARD_FIELDS for key, _ in fields)
+    for obj in ce.getObjectsFrom(masters[0], ce.isShape):
+        item = dict(id=object_id(ce, obj), name=as_text(ce.getName(obj)), attributes={})
+        warnings = []
+        collect_attributes(ce, obj, keys, item, CARD_LAYER, warnings)
+        a = item['attributes']
+        if warnings or any(not isinstance(a.get(k), string_types) or not a[k].strip() for k in keys[:4]):
+            raise ValueError('Missing or invalid card attributes: ' + item['id'])
+        cid = a['card_id']
+        if cid in cards or not re.match(r'^[A-Za-z0-9_-]{1,80}\Z', cid):
+            raise ValueError('Invalid or duplicate card_id: ' + cid)
+        order = a.get('card_order', '').split(',')
+        sections = []
+        for title, fields in CARD_FIELDS:
+            ordered = sorted(fields, key=lambda pair: order.index(pair[0]) if pair[0] in order else len(order))
+            rows = [dict(label=label, value=text_type(a[k])) for k, label in ordered
+                    if k in a and a[k] is not None and a[k] != '']
+            if rows:
+                sections.append(dict(title=title, items=rows))
+        cards[cid] = dict(id=cid, name=a['name'], stage=a[u'ЭТАП'], substage=a[u'ПОДЭТАП'],
+                          stageName=a.get(u'Название_этапа', ''), substageName=a.get(u'Название_подэтапа', a['name']),
+                          sections=sections, photos=item.get('photos', []))
+    return cards, [layer for layer in layers if layer is not masters[0]]
+
+
 def collect_attributes(ce, obj, names, item, layer_id, warnings):
     available = set(as_text(name) for name in ce.getAttributeList(obj))
     photos = sorted((key for key in available if re.match(r'^image_[1-9][0-9]*$', key)),
                     key=lambda key: (len(key), key))
     fields = available.difference(photos)
     selected = sorted(fields) if names is None else [key for key in names if key in fields]
+    if 'card_id' in fields and 'card_id' not in selected:
+        selected.append('card_id')
     for name in selected + photos:
         try:
             value = ce.getAttribute(obj, name)
@@ -794,6 +854,13 @@ def run_export(status):
             if not os.path.isdir(output_dir):
                 raise
     layers = list(ce.getObjectsFrom(ce.scene, ce.isLayer))
+    cards, layers = read_cards(ce, layers)
+    if cards:
+        job['cards'] = list(cards.values())
+    if selected_by_layer is not None:
+        for layer in ce.getObjectsFrom(ce.scene, ce.isLayer):
+            if as_text(ce.getName(layer)) == CARD_LAYER:
+                wanted.difference_update(object_id(ce, obj) for obj in selected_by_layer.get(object_id(ce, layer), []))
     choices = []
     for layer in layers:
         identifier = object_id(ce, layer)
@@ -892,6 +959,11 @@ def run_export(status):
             item = {'id': oid, 'name': as_text(ce.getName(obj)), 'attributes': {},
                     'kind': kind}
             collect_attributes(ce, obj, attribute_names, item, layer_id, job['attributeWarnings'])
+            cid = item['attributes'].get('card_id')
+            if cid and cid not in cards:
+                raise ValueError('Unknown card_id on ' + oid + ': ' + as_text(cid))
+            if cid:
+                item['attributes'] = public_building(item['attributes'])
             batches[batch_kind][0].append(obj)
             batches[batch_kind][1].append(item)
             entry['objects'].append(item)

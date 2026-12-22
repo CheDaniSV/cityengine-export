@@ -109,6 +109,40 @@ class PackageTests(unittest.TestCase):
         package.build(self.job, self.output, marker)
         self.assertTrue(zipfile.is_zipfile(self.output))
 
+    def test_shared_card(self):
+        from PIL import Image
+        from export_cityengine import read_cards, public_building, collect_attributes, CARD_LAYER
+        from unittest.mock import Mock
+        folder = self.root / 'images/cards'
+        folder.mkdir(parents=True)
+        Image.new('RGB', (12, 12), 'red').save(folder / 'one.jpg')
+        attrs = {'name': 'Complex', 'card_id': 'C-1', 'ЭТАП': '1', 'ПОДЭТАП': '1.2',
+                 'image_1': 'one.jpg', 'Площадь_ГНС': '101 м²', 'Инвестор': 'City',
+                 'secret': 'private'}
+        ce = Mock()
+        ce.getName.side_effect = lambda obj: obj
+        ce.getOID.side_effect = lambda obj: obj
+        ce.getObjectsFrom.return_value = ['master']
+        ce.getAttributeList.return_value = list(attrs)
+        ce.getAttribute.side_effect = lambda obj, k: attrs[k]
+        cards, layers = read_cards(ce, [CARD_LAYER, 'buildings'])
+        self.assertEqual(layers, ['buildings'])
+        self.assertEqual(cards['C-1']['sections'][0]['items'][0]['value'], '101 м²')
+        self.assertNotIn('private', json.dumps(cards))
+        building = {'attributes': {}}
+        collect_attributes(ce, 'building', [], building, '1', [])
+        self.assertEqual(building['attributes'], {'card_id': 'C-1'})
+        self.assertEqual(public_building(attrs), {'card_id': 'C-1', 'name': 'Complex'})
+        self.job['projectRoot'] = str(self.root)
+        self.job['cards'] = list(cards.values())
+        self.job['layers'][0]['objects'][0]['attributes'].update(building['attributes'])
+        result = package.build(self.job, self.output)
+        with zipfile.ZipFile(self.output) as z:
+            self.assertIn(result['cards'][0]['images'][0], z.namelist())
+        ce.getObjectsFrom.return_value = ['master', 'duplicate']
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            read_cards(ce, [CARD_LAYER])
+
     def test_card_photos(self):
         from PIL import Image
         from export_cityengine import collect_attributes

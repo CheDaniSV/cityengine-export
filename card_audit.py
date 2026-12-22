@@ -18,12 +18,14 @@ def audit(ce, exporter):
         if not (ce.isShapeLayer(layer) or ce.isStaticModelLayer(layer) or ce.isGraphLayer(layer)):
             continue
         layer_name = exporter.as_text(ce.getName(layer))
+        if layer_name == exporter.CARD_LAYER:
+            continue
         for obj in exporter.layer_objects(ce, layer):
             row = dict(layer=layer_name, id=exporter.object_id(ce, obj),
                        object=exporter.as_text(ce.getName(obj)))
             try:
                 keys = set(exporter.as_text(k) for k in ce.getAttributeList(obj))
-                for key in (u'name', u'ЭТАП'):
+                for key in (u'name', u'ЭТАП', 'card_id'):
                     if key in keys:
                         row[key] = exporter.json_value(ce.getAttribute(obj, key))
                 if u'ЭТАП' in row and ce.isShape(obj):
