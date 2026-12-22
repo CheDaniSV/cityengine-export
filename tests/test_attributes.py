@@ -8,6 +8,34 @@ from export_cityengine import as_text, json_value, collect_attributes, attribute
 
 
 class AttributeTests(unittest.TestCase):
+    def test_card_audit_reads_stage_and_center_without_models(self):
+        import card_audit
+        import export_cityengine
+        stage = u'\u042d\u0422\u0410\u041f'
+
+        class CE(object):
+            def scene(self): return 'scene'
+            def getObjectsFrom(self, parent, predicate):
+                if predicate == self.isLayer: return ['layer']
+                if predicate == self.isShape: return ['house', 'road']
+                return []
+            def isLayer(self, obj): return obj == 'layer'
+            def isShapeLayer(self, obj): return True
+            def isShape(self, obj): return True
+            def isStaticModel(self, obj): return False
+            def getName(self, obj): return obj
+            def getOID(self, obj): return obj + '-id'
+            def getAttributeList(self, obj): return [stage, 'name', 'building'] if obj == 'house' else []
+            def getAttribute(self, obj, key): return {stage: '3', 'name': 'House'}[key]
+            def getVertices(self, obj): return [4, 1, -8, 8, 3, -2]
+
+        result = card_audit.audit(CE(), export_cityengine)
+        self.assertEqual(result['errors'], [])
+        rows = {r['id']: r for r in result['objects']}
+        self.assertEqual(rows['house-id'][stage], '3')
+        self.assertEqual(rows['house-id']['xz'], [6, -5])
+        self.assertNotIn(stage, rows['road-id'])
+
     def test_cancellation_scoped_to_one_export(self):
         import tempfile
         import shutil

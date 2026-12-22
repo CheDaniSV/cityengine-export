@@ -534,12 +534,17 @@ def write_photos(archive, job, item, layer_id, cache, warnings):
                 raise ValueError('Expected a relative image path')
             relative = Path(raw.strip().replace('\\', '/'))
             if (relative.anchor or ':' in raw or '..' in relative.parts or not relative.parts
-                    or relative.parts[0] not in ('images', 'photos')
                     or relative.suffix.lower() not in ('.jpg', '.jpeg', '.png', '.webp')):
-                raise ValueError('Use images/ or photos/ and JPEG, PNG or WebP')
+                raise ValueError('Expected a relative JPEG, PNG or WebP path')
             root = Path(job['projectRoot']).resolve()
-            path = (root / relative).resolve()
-            if not path.is_relative_to(root / relative.parts[0]) or not path.is_file():
+            # Keep existing project-relative attributes working.
+            if relative.parts[0] in ('images', 'photos'):
+                folder = root / relative.parts[0]
+                relative = Path(*relative.parts[1:])
+            else:
+                folder = root / 'images' / 'cards'
+            path = (folder / relative).resolve()
+            if not path.is_relative_to(folder) or not path.is_file():
                 raise ValueError('Missing file or path outside image folder')
             if path not in cache:
                 data, ext = photo_bytes(path)

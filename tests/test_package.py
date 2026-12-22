@@ -144,6 +144,32 @@ class PackageTests(unittest.TestCase):
         Image.new('RGB', (3000, 100), 'green').save(first)
         self.assertNotEqual(export(), old)
 
+    def test_card_paths_relative_to_cards_and_legacy_paths(self):
+        from PIL import Image
+        cards = self.root / 'images' / 'cards'
+        (cards / '3.5').mkdir(parents=True)
+        (self.root / 'photos').mkdir()
+        # QGIS Pillow cannot encode WebP. Use a 12x12 blue WebP fixture.
+        (cards / '3.5' / 'двор.webp').write_bytes(base64.b64decode(
+            'UklGRjoAAABXRUJQVlA4IC4AAACQAQCdASoMAAwAAUAmJaACdLoAA5gA/vtV4/+lwf/S4P/pcH/pcH8bss4bpAAA'))
+        for path, color in [(cards / 'front.jpg', 'red'),
+                            (self.root / 'photos' / 'plan.png', 'green'),
+                            (self.root / 'images' / 'outside.jpg', 'black')]:
+            Image.new('RGB', (12, 12), color).save(path)
+        paths = ['front.jpg', '3.5/двор.webp', r'3.5\двор.webp', 'images/cards/front.jpg',
+                 'photos/plan.png', 'outside.jpg', '../outside.jpg', '/front.jpg', 'C:front.jpg']
+        self.job['projectRoot'] = str(self.root)
+        item = self.job['layers'][0]['objects'][0]
+        item['photos'] = [('image_%d' % i, name) for i, name in enumerate(paths, 1)]
+        manifest = package.build(self.job, self.output)
+        self.assertEqual(manifest['attributeWarningCount'], 4)
+        with zipfile.ZipFile(self.output) as z:
+            p = json.loads(z.read(manifest['layers'][0]['path']))['features'][0]['properties']
+            front, yard, windows_yard, legacy_front, plan = p['images']
+            self.assertEqual(front, legacy_front)
+            self.assertEqual(yard, windows_yard)
+            self.assertEqual(len({front, yard, plan}), 3)
+
     def test_roundtrip_preserves_hole_attributes_and_location(self):
         manifest = package.build(self.job, self.output)
         with zipfile.ZipFile(self.output) as archive:
